@@ -89,7 +89,7 @@ Controls:
 
 | Game | Control |
 | --- | --- |
-| Ethereal Farm | first `<canvas>`, and a button the disposable launch identifies |
+| Ethereal Farm | visible `#settings_button` and a `role="cell"` or `.pixelated` field surface. The live bundle does not use a field `<canvas>`. |
 | Trimps | a resource amount node, and `#offlineProgress` when the warp is up |
 | Vanilla AD | an element inside `#ui` that is a tab button |
 | NG+3 | `#coinAmount` after `#container` is shown |

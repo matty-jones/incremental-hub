@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 1,
+  "definitionVersion": 1,
+  "gameId": "ethereal-farm",
+  "displayName": "Ethereal Farm",
+  "sourceUrl": "https://lodev.org/etherealfarm/",
+  "launchUrl": "https://lodev.org/etherealfarm/",
+  "navigationRules": {
+    "maxDepth": 1,
+    "allowSameOriginNavigation": true,
+    "blockCrossOriginNavigation": false
+  },
+  "storageContext": {
+    "origin": "https://lodev.org",
+    "type": "top-level",
+    "keys": [
+      {
+        "name": "ef_state",
+        "format": "ef-base64",
+        "freshness": "persisted-only",
+        "description": "Primary Ethereal Farm save. The live page sets localstorageNameHTML to ef_state. The unbundled repo index is not the launch page."
+      },
+      {
+        "name": "ef_state_undo",
+        "format": "ef-base64",
+        "freshness": "persisted-only",
+        "description": "Undo copy. loadFromLocalStorage reads it only when the primary key is empty. Not ranked against the primary."
+      },
+      {
+        "name": "ef_state_success",
+        "format": "ef-base64",
+        "freshness": "persisted-only",
+        "description": "Last known good load. Restored with the envelope and never chosen as the pointer."
+      },
+      {
+        "name": "ef_state_prev_version",
+        "format": "ef-base64",
+        "freshness": "persisted-only",
+        "description": "Copy written when a save from an older numeric version is loaded. Not a progress pointer."
+      },
+      {
+        "name": "ef_state_recover",
+        "format": "ef-base64",
+        "freshness": "persisted-only",
+        "description": "Copy of a primary that failed to load, written only when this key was empty. Not a progress pointer."
+      },
+      {
+        "name": "ef_state_daily1",
+        "format": "ef-base64",
+        "freshness": "persisted-only",
+        "description": "Daily cycle copy. Not chosen over the primary or the undo key."
+      },
+      {
+        "name": "ef_state_daily2",
+        "format": "ef-base64",
+        "freshness": "persisted-only",
+        "description": "The other daily cycle copy. Not chosen over the primary or the undo key."
+      }
+    ]
+  },
+  "adapterId": "ethereal-farm-adapter",
+  "adapterVersion": "1.0.0",
+  "saveCoverage": {
+    "mode": "persisted-only",
+    "autosaveIntervalMs": 180000,
+    "keys": [
+      "ef_state",
+      "ef_state_undo",
+      "ef_state_success",
+      "ef_state_prev_version",
+      "ef_state_recover",
+      "ef_state_daily1",
+      "ef_state_daily2"
+    ],
+    "coverage": "complete"
+  },
+  "displayDefaults": {
+    "showIcon": true,
+    "badgeText": "E",
+    "colorPrimary": "#2F6B4F",
+    "colorSecondary": "#1B3D2C"
+  },
+  "versionProbe": {
+    "enabled": true,
+    "minVersion": null,
+    "field": "title",
+    "javascript": "return document.title || '';"
+  },
+  "compatibility": {
+    "minSdkVersion": 30,
+    "features": ["MULTI_PROFILE", "WEB_MESSAGE_LISTENER"],
+    "notes": "Live page https://lodev.org/etherealfarm/ loads minified.js?v=20261108. Upstream main 05a2d00e is v0.18.5, numeric version 525445. Saves newer than that are rejected. The game is GPL-3 and is not vendored. Offline progress is the game's own update loop."
+  },
+  "resourceObservations": [
+    {
+      "type": "save-js",
+      "url": "https://github.com/lvandeve/etherealfarm/blob/05a2d00e024da9315abafd727421b200e22d75ba/save.js",
+      "observed": "encState writes an EF header, four version characters, one ticks-code character, an LZ77 body, and a 16-character checksum. decState rejects a version above the running game and a version at or below 4103."
+    },
+    {
+      "type": "live-html",
+      "url": "https://lodev.org/etherealfarm/",
+      "observed": "The live document sets localstorageNameHTML to ef_state and then loads minified.js. saveNow and state are not page globals. #settings_button opens the menu and #settings_save writes the primary key."
+    }
+  ]
+}

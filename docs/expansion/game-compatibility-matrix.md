@@ -14,7 +14,7 @@ None of these games store the player save in IndexedDB. Searches for `indexedDB`
 
 | Proposed game ID | Game | Launch URL | Origin | Source commit audited | Deployment |
 | --- | --- | --- | --- | --- | --- |
-| `ethereal-farm` | Ethereal Farm | `https://lodev.org/etherealfarm/` | `https://lodev.org` | `lvandeve/etherealfarm` `main` `592c2b84` (2026-10-18) | Not GitHub Pages. Live HTML is a different file from the repo `index.html`. |
+| `ethereal-farm` | Ethereal Farm | `https://lodev.org/etherealfarm/` | `https://lodev.org` | `lvandeve/etherealfarm` `main` `05a2d00e` (2026-11-08, v0.18.5) | Not GitHub Pages. Live HTML is a different file from the repo `index.html`. Registered in Hub. |
 | `trimps` | Trimps | `https://trimps.github.io/` | `https://trimps.github.io` | `Trimps/Trimps.github.io` `master` `b9edb1df` (2025-03-12) | Repo is the site. Live `index.html`, `config.js`, and `main.js` SHA-256 match that commit. |
 | `antimatter-dimensions` | Modern vanilla Antimatter Dimensions | `https://ivark.github.io/AntimatterDimensions/` | `https://ivark.github.io` | Source `IvarK/AntimatterDimensionsSourceCode` `master` `5409e320` (2026-07-17). Release merge `0b70035a` (2026-07-17). | `release` is built and pushed to `IvarK/AntimatterDimensions` `master`. Live deploy commit message names `0b70035a` (2026-08-28, deploy commit `6872931a`). |
 | `antimatter-dimensions-ng3` | NG+3 / Aarex's Modifications | `https://aarextiaokhiao.github.io/NG-plus-3/` | `https://aarextiaokhiao.github.io` | `aarextiaokhiao/NG-plus-3` `master` `9a99e040` (2023-01-11) | Live `index.html` SHA-256 matches that commit. `post-NG-plus-3` is older (2022-02-16, `bb1d18f1`) and is not the live page. |
@@ -56,7 +56,7 @@ Do not launch these builds:
 
 ### Ethereal Farm
 
-Repo: `lvandeve/etherealfarm`, branch `main` only, commit `592c2b84b9bfb02ffd65ad82e3ef1b9cdf492256`. README line 3 is `https://lodev.org/etherealfarm/`. GitHub Pages is not enabled for the source repo.
+Repo: `lvandeve/etherealfarm`, branch `main`, commit `05a2d00e024da9315abafd727421b200e22d75ba` (2026-11-08, v0.18.5). The October audit commit `592c2b84` was 0.18.4d. README line 3 is `https://lodev.org/etherealfarm/`. GitHub Pages is not enabled for the source repo. The game is GPL-3, copyright 2020-2026 Lode Vandevenne. Hub loads the live page and does not vendor the source.
 
 Live `https://lodev.org/etherealfarm/` (fetched 2026-10-22) is 1723 bytes and does not match repo `index.html` (3476 bytes). The live inline script is:
 
@@ -75,7 +75,7 @@ It then loads `minified.js?v=20261018`. Repo `index.html` line 49 sets `localsto
 
 `utils.js` `setLocalStorage` / `getLocalStorage` (lines 233-242) use `window.localStorage[name]`.
 
-`main.js` lines 26-31 set `version_major = 0`, `version_minor = 18`, `version_patch = 4`, `version_sub = 3`. `formatVersion` appends a letter when `version_sub > 0`, so this source displays `0.18.4d`. The numeric code is `525444`. The live bundle contains the literal `525444` and the changelog text `0.18.4 (2026-09-19)`. It does not contain the literal `0.18.4d` or `ef_state`. The prefix is applied by the live HTML, and the minified decoder uses `window.localstorageNameHTML` (found in the bundle). **Verified** on WebView 155.0.8059.43: `document.title` is `Ethereal Farm v0.18.4d` and `window.localstorageNameHTML` is `ef_state`. `typeof saveNow` is `undefined` on that page, and a fresh profile's `localStorage` was still empty two seconds later, so the suffix keys are not yet observed at runtime.
+`main.js` at `05a2d00e` sets `version_major = 0`, `version_minor = 18`, `version_patch = 5`, `version_sub = 0`. The display title is `Ethereal Farm v0.18.5`. The numeric code is `525445`. Live `minified.js?v=20261108` contains `525445` and `0.18.5`. It does not contain the literal `ef_state` or `state_soft`. The prefix is applied by the live HTML (`localstorageNameHTML = 'ef_state'`), and the bundle reads `window.localstorageNameHTML`. `saveNow` and `state` are not globals. `#settings_button` and `#settings_save` survive minification. The save-key suffixes are concatenated in the bundle as `_recover`, `_success`, `_prev_version`, `_undo`, `_daily1`, and `_daily2`. Offline catch-up is `update()` from `state.prevtime`, so the Hub capability is elapsed time, not a second offline call. `decState` still does not return reason 9.
 
 `save.js` `save` (line 3284) calls `presave` then `encState`. `presave` (line 3250) writes notation and precision onto `state`. `game.js` `saveNow` (line 48) stores the encoded string on the primary key and, unless the window is unloading, copies it onto the daily key. Autosave is `time > lastSaveTime + 180` in `game.js` line 7009. `util.getTime` (`utils.js` line 659) is `Date.now()/1000`. The action autosave is lines 7028-7030.
 
@@ -229,8 +229,8 @@ Disposable profiles on `PixelFold_API34` (`emulator-5556`), 21 October 2026. No 
 | B2 `prompt()` | Appeared. The dialog blocked JavaScript. Accepting the focused field required moving to the button, then the call returned. |
 | B2 `<input type="file">` | Returned. A tap on a visible file input did not open DocumentsUI or another chooser within 3 seconds, and the page stayed responsive. |
 | B2 `data:` download | Returned. A tap on `<a download href="data:text/plain,...">` did not show a chooser or a notification for that file within 3 seconds. |
-| B3 Ethereal Farm title | Verified. `document.title` is `Ethereal Farm v0.18.4d`. `window.localstorageNameHTML` is `ef_state`. |
-| B3 keys after `saveNow()` | Blocked. On the live page `typeof saveNow` is `undefined`, and `Object.keys(localStorage)` was `[]` two seconds later on a fresh profile. The suffix list is not yet observed at runtime. |
+| B3 Ethereal Farm title | Verified on v0.18.5. `document.title` is `Ethereal Farm v0.18.5`. `window.localstorageNameHTML` is `ef_state`. |
+| B3 keys after a manual save | `typeof saveNow` is `undefined`. Clicking `#settings_save` on a disposable profile wrote `ef_state` and `ef_state_daily2`. The write lands after the click returns. |
 | B4 AD browser gate | Verified. `navigator.userAgent` contains `Chrome/155.0.8059.43` and `; wv`. `#browser-warning` computed display is `none`. The document title is `Antimatter Dimensions`. |
 
 ## Unresolved experiments

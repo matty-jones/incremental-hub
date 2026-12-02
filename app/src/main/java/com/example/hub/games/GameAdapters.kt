@@ -9,6 +9,7 @@ object GameAdapters {
         "fe000000-adapter" -> Fe000000Adapter()
         "trimps-adapter" -> TrimpsAdapter()
         "synergism-adapter" -> SynergismAdapter()
+        "ethereal-farm-adapter" -> EtherealFarmAdapter()
         else -> null
     }
 }

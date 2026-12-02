@@ -15,6 +15,7 @@ object HubGameAccent {
         "shark-incremental" -> HubColors.Azure
         "trimps" -> HubColors.Teal
         "synergism" -> HubColors.Ice
+        "ethereal-farm" -> HubColors.Sprig
         else -> HubColors.GameAccents[stableIndex(gameId)]
     }
 

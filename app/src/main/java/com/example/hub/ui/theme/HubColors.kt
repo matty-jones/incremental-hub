@@ -25,6 +25,7 @@ object HubColors {
     val Teal = Color(0xFF35C7B7)
     val Azure = Color(0xFF58B9F0)
     val Ice = Color(0xFF81D9E8)
+    val Sprig = Color(0xFF7DCEA0)
 
     val TextPrimary = Color(0xFFF0F3F5)
     val TextSecondary = Color(0xFFAEC0C9)

@@ -34,6 +34,13 @@ class HubGameAccentTest {
     }
 
     @Test
+    fun etherealFarmUsesSprigNotTheDefinitionGreen() {
+        assertEquals(HubColors.Sprig.toArgb(), HubGameAccent.forGame("ethereal-farm").toArgb())
+        assertNotEquals(Color(0xFF2F6B4F).toArgb(), HubGameAccent.forGame("ethereal-farm").toArgb())
+        assertNotEquals(HubColors.Gold.toArgb(), HubGameAccent.forGame("ethereal-farm").toArgb())
+    }
+
+    @Test
     fun unknownIdsStayInTheCoolFamilyAndAreStable() {
         val ids = listOf("future-game", "zeta", "alpha")
         val forward = ids.map { HubGameAccent.forGame(it).toArgb() }

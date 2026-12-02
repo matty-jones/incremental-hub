@@ -299,7 +299,8 @@ class SaveEnvelopeTest {
         assertNotNull(GameAdapters.create("trimps-adapter"))
         assertNotNull(GameAdapters.create("synergism-adapter"))
         assertEquals("Synergysave2", GameAdapters.create("synergism-adapter")!!.storageKey)
-        assertNull(GameAdapters.create("ethereal-farm-adapter"))
+        assertNotNull(GameAdapters.create("ethereal-farm-adapter"))
+        assertEquals("ef_state", GameAdapters.create("ethereal-farm-adapter")!!.storageKey)
         assertNull(GameAdapters.create("antimatter-dimensions-adapter"))
         assertNull(GameAdapters.create("antimatter-dimensions-ng3-adapter"))
     }

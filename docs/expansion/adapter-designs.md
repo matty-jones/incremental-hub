@@ -48,13 +48,15 @@ Do not add a general multi-key framework beyond this envelope. Trimps and Synerg
 
 ## `ethereal-farm-adapter` 1.0.0
 
-Launch `https://lodev.org/etherealfarm/`. Origin `https://lodev.org`.
+Implemented. Catalogue `assets/games/ethereal-farm.json`, profile `hub-game-ethereal-farm`, launch `https://lodev.org/etherealfarm/`. Origin `https://lodev.org`. Live reference is v0.18.5, numeric version `525445`, commit `05a2d00e`. The page is not vendored.
+
+`saveNow` and `state` are not globals in `minified.js?v=20261108`. Capture clicks `#settings_button` and then `#settings_save`. It does not click the export control. A visible `Computing` label defers capture. Two unequal valid primaries stay `INCONCLUSIVE`. `offlineSupport` is elapsed time: `update()` applies `state.prevtime`. Hub does not call a second offline function. Reason 9 is still named in `utils_save.js` and is not returned by `decState` in this commit, so there is no beta fixture to reject.
 
 ### Storage
 
-Read the prefix from the page before any encode: `window.localstorageNameHTML` if it is a non-empty string, otherwise `local`. On the live page that prefix is `ef_state`, verified on WebView 155.0.8059.43. Do not hard-code `state_soft`. That string is the repo's unbundled `index.html` only. `saveNow` is not a global on that page, so the suffix keys were not observed in a fresh profile.
+The adapter reads `window.localstorageNameHTML` and stops unless it is `ef_state`. It does not fall back to `local`. The unbundled repo index is not the launch page. The suffix names are in the minified concatenation. A disposable manual save on `PixelFold_API34` wrote `ef_state` and `ef_state_daily2` only. The other suffixes were not written by that fresh save.
 
-Required progress key: `<prefix>`.
+Required progress key: `ef_state`.
 
 Backup keys, captured and restored when present, not ranked against the primary:
 
@@ -69,17 +71,17 @@ The game's own load uses primary, then undo (`game.js` `loadFromLocalStorage`). 
 
 ### Readiness
 
-`typeof state !== 'undefined' && state && !state.save_error && typeof state.g_numticks === 'number'`, and at least one `<canvas>` in the document. The HTML shell has no game root. The canvas check is the visible-UI signal available without a new id. Confirm the selector on a disposable launch before coding the probe.
+Title `Ethereal Farm v0.18.5`, prefix `ef_state`, a visible `#settings_button`, and a visible field surface. The live `minified.js?v=20261108` draws the field with `role="cell"` and `.pixelated` divs. It does not put the field on a `<canvas>`. `state` is not a global, so the probe does not read it. A newer title fails closed. On the open Fold the largest cell was 64 by 64 CSS pixels inside an 841 by 645 view, so no viewport meta was added.
 
 ### Capture
 
-Call `saveNow()` only when `typeof saveNow === 'function'` and `autoSaveOk()` would be true, or the player used an explicit Hub capture. `saveNow` runs `presave`, which writes notation onto `state`. Record that in the summary. Do not increment `g_numautosaves`; that belongs to the game's interval.
+The live bundle does not expose `saveNow`. Capture opens `#settings_button` when `#settings_save` is not already in the document, then clicks `#settings_save`. That is the game's manual save. The button calls the save and the storage write lands after the click returns, through `localStorage[key] = value` rather than `setItem`. Capture polls for a changed `ef_state` for up to 5 seconds. It does not increment `g_numautosaves` and it does not click `#settings_export`. If the visible status is `Computing`, or the save control is missing, capture returns no payload and sets `captureDecline()` so the previous snapshot stays. A fresh field fast-forwarded a two-hour gap without showing `Computing`; the page showed `Large time delta` and the primary bytes did not change.
 
-Validate by the game's own header: length, base64, leading `EF`, and a numeric version less than or equal to the running `version` global. Re-implementing `decState` in Kotlin is not required for the first version. `validate` can check the `EF` prefix, base64, and that the version nibble is not newer than a recorded maximum. A full decode stays in the page via `load`'s failure reason if an import is attempted.
+`validate` checks the envelope, the `EF` header, the base64 alphabet, length 22 through 10,000,000, and a version from 4104 through 525445. It does not reimplement LZ77 or the checksum. A header newer than 525445 or at or below 4103 is rejected.
 
 ### Restore
 
-Bootstrap writes the envelope, then loads the real URL. Do not call `load()` on top of a bootstrap write. The game's `loadFromLocalStorage` is the loader. `acceptsRuntime` compares `state.g_numticks`, `state.g_numresets`, and the numeric version. Ticks may increase. Resets must not decrease. A newer numeric version than the snapshot's header is a failed restore.
+Bootstrap writes the envelope, then loads the real URL. Do not call `load()` on top of a bootstrap write. The game's `loadFromLocalStorage` is the loader. `acceptsRuntime` checks the prefix, the 0.18.5 title, and that every envelope slot matches `localStorage`. It does not call save. `g_numticks` and `g_numresets` stay inside the closure.
 
 ### Comparison
 
@@ -94,7 +96,7 @@ Until that view exists, `compare` returns `MATCH` only for equal primary strings
 
 ### Recovery
 
-If the primary key is missing or fails the `EF` check, the candidate is the undo key, then none. Do not promote `_daily1` automatically. The game shows those only in its recovery dialog.
+If the primary key is absent, the candidate is a valid undo key, then none. A present primary that fails the `EF` check is not replaced by undo, because `loadFromLocalStorage` only reads undo when the primary is empty. Do not promote `_daily1`. The game shows those only in its recovery dialog.
 
 ### Failure
 

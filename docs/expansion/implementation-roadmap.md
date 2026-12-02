@@ -10,14 +10,14 @@ Estimates are relative: **S** is a few files and the existing test style, **M** 
 | --- | --- | --- | --- |
 | B1 | Pixel Fold AVD died in `ProfileStore.getInstance()` on WebView 113.0.5672.136. | The qualification plan's fold gates cannot run. | Done on this branch. WebView 155.0.8059.43 is installed on `PixelFold_API34`. `FoldProfileContinuityTest` launches the Hub, creates a profile, and keeps one Shark WebView across folded and unfolded postures. `Pixel6_API34_PS` was not deleted. |
 | B2 | JS dialog, file input, and `data:` download were unobserved. | NG+3 migrations call `prompt`. File import is optional if text import exists. | Done. On WebView 155.0.8059.43, `alert`, `confirm`, and `prompt` appear and return. A file input and a `data:` download return without a system UI. Recorded in `game-compatibility-matrix.md`. |
-| B3 | Ethereal Farm live `document.title` suffix was not in the bundle as a literal. | The adapter must know the running version it refuses to exceed. The numeric code `525444` is verified. | Title verified: `Ethereal Farm v0.18.4d`, prefix `ef_state`. The key list after `saveNow()` is still blocked: `saveNow` is not a global, and a fresh profile's `localStorage` stayed empty. |
+| B3 | Ethereal Farm live `document.title` suffix was not in the bundle as a literal. | The adapter must know the running version it refuses to exceed. The numeric code for v0.18.5 is `525445`. | Title verified: `Ethereal Farm v0.18.5`, prefix `ef_state`. `saveNow` is not a global. A disposable `#settings_save` click wrote `ef_state` and `ef_state_daily2`. |
 | B4 | AD user agent versus `supportedBrowsers` was unverified on-device. | A failed check never calls `init()`, so there is no save to capture. | Done. UA contains `Chrome/155.0.8059.43`. `#browser-warning` display is `none`. |
 
-B2 does not block Trimps. B3's remaining gap blocks only the Ethereal Farm key list, not the version ceiling. B4 does not block vanilla AD's browser gate on this WebView. B1 does not block fold evidence.
+B2 does not block Trimps. B3 is closed for v0.18.5: the title, the `ef_state` prefix, and a disposable settings-save key list are recorded. B4 does not block vanilla AD's browser gate on this WebView. B1 does not block fold evidence.
 
 ## Milestone 0 — Close the evidence gaps
 
-**Status:** done, with one remaining gap. B1, B2, and B4 are verified on WebView 155.0.8059.43. B3's title and `ef_state` prefix are verified. The key list after `saveNow()` is blocked because that function is not global. See `game-compatibility-matrix.md`.
+**Status:** done. B1, B2, and B4 are verified on WebView 155.0.8059.43. B3 is verified on v0.18.5: title `Ethereal Farm v0.18.5`, prefix `ef_state`, and a disposable `#settings_save` wrote `ef_state` and `ef_state_daily2`. `saveNow` is not a global. See `game-compatibility-matrix.md`.
 
 **Depends on:** this research. **Complexity:** S. **Release:** none.
 
@@ -77,9 +77,9 @@ Definition of done:
 
 ## Milestone 4 — Ethereal Farm
 
-**Depends on:** B3 and Milestone 1. **Complexity:** M.
+**Depends on:** B3 and Milestone 1. **Complexity:** M. Implemented against live v0.18.5 (`05a2d00e`, `minified.js?v=20261108`).
 
-Prefix comes from `localstorageNameHTML` on the live page. Primary key is the only resume candidate. Backup suffixes are stored and restored, not ranked.
+Prefix comes from `localstorageNameHTML` on the live page and must be `ef_state`. A valid primary is the resume candidate. Undo is used only when the primary key is absent. Backup suffixes are stored and restored, not ranked. Offline catch-up stays inside the game's `update()` loop.
 
 Definition of done:
 

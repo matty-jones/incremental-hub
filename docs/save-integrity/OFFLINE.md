@@ -9,9 +9,9 @@ Hub does not invent idle gains. A game is eligible for automatic catch-up only t
 | Unsupported | Hub keeps the live session and says that offline progression is not available. |
 | Native on load | The game calculates the gap itself when its save is loaded. Hub does not also call that function after a warm resume. A process death or reboot uses this path. |
 | Native on resume | The game exposes the same calculation for a page whose save clock has not moved. Hub may call that function only when the checks below pass. |
-| Elapsed time | The game already applies real elapsed time in its ordinary loop. Hub does not add a second calculation. No current adapter uses this. |
+| Elapsed time | The game already applies real elapsed time in its ordinary loop. Hub does not add a second calculation. Ethereal Farm uses this. |
 
-Shark Incremental is the only qualified game. Its capability is native on resume, adapter `shark-incremental-adapter` 1.0.0. Trimps, Synergism, and the other registered games stay unsupported.
+Shark Incremental is qualified for native on resume, adapter `shark-incremental-adapter` 1.0.0. Ethereal Farm is qualified for elapsed time, adapter `ethereal-farm-adapter` 1.0.0. Trimps, Synergism, and the other registered games stay unsupported.
 
 ## Shark contract
 
@@ -33,6 +33,12 @@ The adapter script computes that gap in the page and calls `simulateOffline(gap)
 The same absence is not applied twice. After a completed run, `latest_time` is current, so a second call returns short and does not call `simulateOffline` again. If the live loop already moved `latest_time`, or the storage hash no longer matches the checkpoint, Hub does not call `simulateOffline`. It does not reload the checkpoint over the live session. A different boot, including process death and reboot, is left to `loadGame` and is not also sent through `simulateOffline`.
 
 Shark's offline radio, `offline.active`, and `offline.nosave` are respected. A gap under 60 seconds, a fold, the vault, and the in-game menu do not start this path.
+
+## Ethereal Farm contract
+
+Upstream `update` in `game.js` at `05a2d00e` (v0.18.5) reads `util.getTime() - state.prevtime`, and `util.getTime` is `Date.now() / 1000`. The loop starts every 333 ms after `loadFromLocalStorage`. A gap over 2 seconds fast-forwards. A gap over 300 seconds sets `large_time_delta` and can show `Computing` while that catch-up is still running. A paused game adds the gap to pause time and moves `prevtime` to now, so it does not produce. There is no separate offline function.
+
+Hub's capability for this game is elapsed time. On a warm return it resumes WebView timers and does not call another calculation, pass a duration, or rewrite `prevtime`. A process death is left to the game's next load and `update`. The menu line does not say `ran` for this path. Capture does not press the settings save control while `Computing` is visible, so a partial catch-up is not stored over the previous snapshot.
 
 ## Checkpoint
 
