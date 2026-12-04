@@ -20,6 +20,7 @@ import androidx.webkit.Profile
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.example.hub.games.DocumentLayout
+import com.example.hub.games.EtherealFarmAdapter
 import com.example.hub.games.SharkLayout
 import com.example.hub.games.TrimpsLayout
 import com.example.hub.games.unwrapJsResult
@@ -62,10 +63,11 @@ fun WebViewHost(
     pageZoomPercent: Int,
     pageScaleMode: PageScaleMode,
     presentationEpoch: Int,
+    navigationEpoch: Int,
     documentGate: DocumentGate,
     onTakeRetained: () -> WebView?,
     onWebViewCreated: (WebView) -> Unit,
-    onPageFinished: (url: String, finishToken: Int) -> Unit,
+    onPageFinished: (url: String, finishToken: Int, navigationEpoch: Int) -> Unit,
     onMainFrameError: (String) -> Unit,
     onResourceDiagnostic: (DiagnosticSeverity, String) -> Unit,
     onExplicitLoad: (String) -> Unit,
@@ -117,6 +119,7 @@ fun WebViewHost(
                         presentationEpoch = presentationEpoch,
                         appliedTextZoom = textZoomPercent,
                         gameId = gameId,
+                        navigationEpoch = navigationEpoch,
                     )
                     tag = slot
                     bindLayoutBridge(this, slot)
@@ -166,12 +169,15 @@ fun WebViewHost(
                             )
                             if (isSharkUrl(url)) {
                                 view.evaluateJavascript(sharkDocumentStartScript(), null)
+                            } else if (isEtherealUrl(url)) {
+                                view.evaluateJavascript(EtherealFarmAdapter.JS_BOOT_OBSERVER, null)
                             }
                         }
 
                         override fun onPageFinished(view: WebView, url: String) {
                             val current = view.tag as? Slot
                             val token = current?.finishToken ?: -1
+                            val epoch = current?.navigationEpoch ?: -1
                             Log.d(TAG, "WebViewHost: onPageFinished url=$url token=$token gameId=$gameId")
                             if (current != null) {
                                 current.layoutAppliedForUrl = null
@@ -180,7 +186,7 @@ fun WebViewHost(
                                 current.forceReconcile = true
                                 reconcilePresentation(view, current)
                             }
-                            if (url != "about:blank") onPageFinished(url, token)
+                            if (url != "about:blank") onPageFinished(url, token, epoch)
                         }
 
                         override fun onReceivedError(
@@ -232,7 +238,7 @@ fun WebViewHost(
                         WebViewCompat.setProfile(this, profileName!!)
                         slot.profileName = profileName
                         Log.d(TAG, "WebViewHost: bound profile '$profileName' before $launchUrl")
-                        navigate(this, slot, launchUrl!!, loadToken, "initial", onExplicitLoad)
+                        navigate(this, slot, launchUrl!!, loadToken, navigationEpoch, "initial", onExplicitLoad)
                     }
                     onWebViewCreated(this)
                 }
@@ -268,17 +274,17 @@ fun WebViewHost(
                 WebViewCompat.setProfile(webView, profileName!!)
                 slot.profileName = profileName
                 Log.d(TAG, "WebViewHost: bound profile '$profileName' before $launchUrl")
-                navigate(webView, slot, launchUrl!!, loadToken, "initial", onExplicitLoad)
+                navigate(webView, slot, launchUrl!!, loadToken, navigationEpoch, "initial", onExplicitLoad)
             }
             if (slot.profileName != null && launchUrl != null && loadToken != slot.appliedLoadToken) {
-                navigate(webView, slot, launchUrl, loadToken, "load-token", onExplicitLoad)
+                navigate(webView, slot, launchUrl, loadToken, navigationEpoch, "load-token", onExplicitLoad)
             }
             if (slot.profileName != null &&
                 launchUrl != null &&
                 reloadEpoch != slot.appliedReloadEpoch &&
                 state is SessionState.Playing
             ) {
-                navigate(webView, slot, launchUrl, loadToken, "reload-epoch", onExplicitLoad)
+                navigate(webView, slot, launchUrl, loadToken, navigationEpoch, "reload-epoch", onExplicitLoad)
                 slot.appliedReloadEpoch = reloadEpoch
             }
         },
@@ -295,20 +301,31 @@ private fun navigate(
     slot: Slot,
     url: String,
     loadToken: Int,
+    navigationEpoch: Int,
     reason: String,
     onExplicitLoad: (String) -> Unit,
 ) {
+    if (reason != "reload-epoch" &&
+        slot.appliedLoadToken == loadToken &&
+        slot.navigatedUrl == url
+    ) {
+        return
+    }
     if (isSharkUrl(url)) {
         prepareSharkViewport(webView)
         if (!slot.documentStartInstalled) {
             slot.documentStartInstalled = installSharkDocumentStart(webView, url)
         }
+    } else if (isEtherealUrl(url) && !slot.documentStartInstalled) {
+        slot.documentStartInstalled = installEtherealDocumentStart(webView, url)
     }
     slot.layoutAppliedForUrl = null
     slot.appliedPageZoom = -1
     // Stamp before loadUrl so onPageStarted/onPageFinished can attribute the document.
     slot.appliedLoadToken = loadToken
     slot.finishToken = loadToken
+    slot.navigationEpoch = navigationEpoch
+    slot.navigatedUrl = url
     Log.d(TAG, "WebViewHost: loadUrl reason=$reason token=$loadToken url=$url")
     onExplicitLoad(reason)
     webView.loadUrl(url)
@@ -346,6 +363,19 @@ private fun ensureLayoutListener(webView: WebView) {
 }
 
 internal fun isSharkUrl(url: String?): Boolean = url?.contains("shark-incremental") == true
+
+internal fun isEtherealUrl(url: String?): Boolean = url?.contains("etherealfarm") == true
+
+internal fun installEtherealDocumentStart(webView: WebView, url: String?): Boolean {
+    if (!isEtherealUrl(url) || url.isNullOrBlank()) return false
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return false
+    val match = Regex("^(https?)://([^/]+)").find(url) ?: return false
+    val rules = setOf("${match.groupValues[1]}://${match.groupValues[2]}")
+    return runCatching {
+        WebViewCompat.addDocumentStartJavaScript(webView, EtherealFarmAdapter.JS_BOOT_OBSERVER, rules)
+        true
+    }.getOrDefault(false)
+}
 
 /** Wide viewport stays on so a device-width meta can track both fold postures. */
 internal fun prepareSharkViewport(webView: WebView) {
@@ -767,6 +797,8 @@ private class Slot(
     var gaveUpWidth: Int = -1,
     var gaveUpHeight: Int = -1,
     var documentStartInstalled: Boolean = false,
+    var navigationEpoch: Int = 0,
+    var navigatedUrl: String? = null,
     var lastFault: String = "",
     var lastAck: PresentationAck? = null,
     var onAck: ((PresentationAck) -> Unit)? = null,

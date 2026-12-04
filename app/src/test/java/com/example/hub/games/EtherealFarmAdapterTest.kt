@@ -72,8 +72,8 @@ class EtherealFarmAdapterTest {
         assertTrue(adapter.summarize(played).detail.contains("ef_state_undo"))
         assertFalse(adapter.summarize(played).detail.contains(played))
         assertEquals(SaveComparison.MATCH, adapter.compare(played, played))
-        assertEquals(SaveComparison.INCONCLUSIVE, adapter.compare(other, played))
-        assertEquals(ProgressionClass.UNORDERED, adapter.classifyProgress(other, played))
+        assertEquals(SaveComparison.LIVE_AHEAD, adapter.compare(other, played))
+        assertEquals(ProgressionClass.ADVANCED, adapter.classifyProgress(other, played))
         assertEquals(ProgressionClass.EQUAL, adapter.classifyProgress(played, played))
         assertEquals(played, adapter.chooseStored(listOf(played, other)))
 
@@ -120,15 +120,175 @@ class EtherealFarmAdapterTest {
         val restarted = planBackgroundResume(resume(sameBoot = false))
         assertEquals(ResumeAction.DELEGATE_TO_LOAD, restarted.action)
         assertNotEquals("ran", restarted.report)
-        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("settings_save"))
-        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("settings_button"))
         assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("localstorageNameHTML"))
+        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("a&&a(b)"))
+        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("86400"))
+        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains(".done="))
+        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains(".Kp="))
+        assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("settings_save"))
+        assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("settings_button"))
+        assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains(".click("))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("settings_export"))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("g_numautosaves"))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("simulateOffline"))
+        assertFalse(EtherealFarmAdapter.JS_BOOT_OBSERVER.contains("prototype.getItem"))
         assertTrue(EtherealFarmAdapter.JS_READY.contains(EtherealFarmSave.TITLE))
         assertTrue(EtherealFarmAdapter.JS_READY.contains("settings_button"))
         assertTrue(EtherealFarmAdapter.JS_READY.contains("role=\"cell\""))
+    }
+
+    @Test
+    fun measuredCountersOrderOfflineProgressAndLeaveZeroProgressEqual() {
+        val start = "1700000000"
+        val stored = measured(ticks = "500", runtime = "100", start = start)
+        val shortGap = measured(ticks = "515", runtime = "105", start = start, body = 'B')
+        val longGap = measured(ticks = "20000", runtime = "7300", start = start, body = 'C')
+        val sameCounters = measured(ticks = "500", runtime = "100", start = start, body = 'D')
+        val paused = measured(ticks = "500", runtime = "100", start = start, paused = true, body = 'E')
+        val reset = measured(ticks = "800", runtime = "140", start = start, tree = "0", body = 'F')
+        val fewerPlants = measured(ticks = "800", runtime = "140", start = start, planted = "1", body = 'G')
+        val fresh = measured(ticks = "0", runtime = "0", start = "1700001000", tree = "0", tree2 = "0", planted = "0", resets = "0")
+        val otherGame = measured(ticks = "900", runtime = "200", start = "1700005000", body = 'H')
+        val contradiction = measured(ticks = "800", runtime = "1", start = start, body = 'I')
+        val huge = measured(ticks = "1" + "0".repeat(20), runtime = "100000", start = start, body = 'J')
+        val huger = measured(ticks = "2" + "0".repeat(20), runtime = "100001", start = start, body = 'K')
+
+        assertEquals(SaveComparison.LIVE_AHEAD, adapter.compare(shortGap, stored))
+        assertEquals(ProgressionClass.ADVANCED, adapter.classifyProgress(shortGap, stored))
+        assertEquals(SaveComparison.LIVE_AHEAD, adapter.compare(longGap, stored))
+        assertEquals(ProgressionClass.ADVANCED, adapter.classifyProgress(longGap, stored))
+        assertEquals(SaveComparison.MATCH, adapter.compare(sameCounters, stored))
+        assertEquals(ProgressionClass.EQUAL, adapter.classifyProgress(sameCounters, stored))
+        assertEquals(ProgressionClass.EQUAL, adapter.classifyProgress(paused, stored))
+        assertEquals(ProgressionClass.ADVANCED, adapter.classifyProgress(reset, stored))
+        assertEquals(ProgressionClass.ADVANCED, adapter.classifyProgress(fewerPlants, stored))
+        assertEquals(SaveComparison.LIVE_BEHIND, adapter.compare(fresh, stored))
+        assertEquals(ProgressionClass.REGRESSED, adapter.classifyProgress(fresh, stored))
+        assertEquals(ProgressionClass.ADVANCED, adapter.classifyProgress(fresh, null))
+        assertEquals(ProgressionClass.INCOMPARABLE, adapter.classifyProgress(otherGame, stored))
+        assertEquals(SaveComparison.INCONCLUSIVE, adapter.compare(otherGame, stored))
+        assertEquals(ProgressionClass.INCOMPARABLE, adapter.classifyProgress(contradiction, stored))
+        assertEquals(ProgressionClass.ADVANCED, adapter.classifyProgress(huger, huge))
+        assertTrue(adapter.summarize(stored).detail.contains("gameTicks=500"))
+        assertFalse(adapter.summarize(stored).detail.contains(stored))
+    }
+
+    @Test
+    fun sameTicksBucketWithoutCountersIsUnavailableNotAFailedRestore() {
+        val left = envelope(modern(525445, 4, 'A'))
+        val right = envelope(modern(525445, 4, 'B'))
+        assertEquals(SaveComparison.INCONCLUSIVE, adapter.compare(right, left))
+        assertEquals(ProgressionClass.UNORDERED, adapter.classifyProgress(right, left))
+        val staleSidecar = envelope(
+            modern(525445, 4, 'C'),
+            progress = org.json.JSONObject()
+                .put("v", 1)
+                .put("start", "1700000000")
+                .put("ticks", "5")
+                .put("runtime", "1")
+                .toString(),
+        )
+        assertEquals(ProgressionClass.UNORDERED, adapter.classifyProgress(staleSidecar, left))
+        assertNull(EtherealFarmProgress.describe(staleSidecar))
+    }
+
+    @Test
+    fun nativeLoadRejectsAnEmptyOrFreshStartAndAcceptsTheCheckpoint() {
+        val intended = measured(ticks = "500", runtime = "100")
+        val primary = SaveEnvelope.decode(intended, adapter.envelopePolicy()).let { decoded ->
+            (decoded as EnvelopeDecode.Ok).bundle.slot(EtherealFarmSave.PRIMARY)!!.value
+        }
+        assertEquals(
+            RuntimeVerdict.REJECTED,
+            EtherealFarmProgress.nativeLoad(intended, bootSeen = true, hadPrimary = false, bootPrimary = null, currentPrimary = null),
+        )
+        assertEquals(
+            RuntimeVerdict.ACCEPTED,
+            EtherealFarmProgress.nativeLoad(intended, bootSeen = true, hadPrimary = true, bootPrimary = primary, currentPrimary = null),
+        )
+        val freshPrimary = SaveEnvelope.decode(
+            measured(ticks = "0", runtime = "0", start = "1700001000", tree = "0", tree2 = "0", planted = "0", resets = "0"),
+            adapter.envelopePolicy(),
+        ).let { (it as EnvelopeDecode.Ok).bundle.slot(EtherealFarmSave.PRIMARY)!!.value }
+        assertEquals(
+            RuntimeVerdict.REJECTED,
+            EtherealFarmProgress.nativeLoad(intended, bootSeen = false, hadPrimary = null, bootPrimary = null, currentPrimary = freshPrimary),
+        )
+        assertEquals(
+            RuntimeVerdict.DEFERRED,
+            EtherealFarmProgress.nativeLoad(intended, bootSeen = false, hadPrimary = null, bootPrimary = null, currentPrimary = null),
+        )
+        assertEquals(
+            RuntimeVerdict.ACCEPTED,
+            EtherealFarmProgress.nativeLoad(null, bootSeen = true, hadPrimary = false, bootPrimary = null, currentPrimary = null),
+        )
+    }
+
+    @Test
+    fun captureWaitsForASafeMeasuredSaveAndDoesNotTouchTheMenu() {
+        assertNull(
+            EtherealFarmProgress.captureBlock(
+                computing = false,
+                dialogListKnown = true,
+                dialogUnsafe = false,
+                saveFunctions = 1,
+                autoSaveOk = true,
+                measured = true,
+            ),
+        )
+        assertEquals(
+            "computing",
+            EtherealFarmProgress.captureBlock(true, true, false, 1, true, true),
+        )
+        assertEquals(
+            "dialog",
+            EtherealFarmProgress.captureBlock(false, true, true, 1, true, true),
+        )
+        assertEquals(
+            "dialog",
+            EtherealFarmProgress.captureBlock(false, false, false, 1, true, true),
+        )
+        assertEquals(
+            "protected",
+            EtherealFarmProgress.captureBlock(false, true, false, 1, false, true),
+        )
+        assertEquals(
+            "protected",
+            EtherealFarmProgress.captureBlock(false, true, false, 1, null, true),
+        )
+        assertEquals(
+            "nosave",
+            EtherealFarmProgress.captureBlock(false, true, false, 0, true, true),
+        )
+        assertEquals(
+            "unmeasured",
+            EtherealFarmProgress.captureBlock(false, true, false, 1, true, false),
+        )
+        assertTrue(EtherealFarmAdapter.JS_BOOT_OBSERVER.contains("__hubEfBoot"))
+        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("guardFn"))
+    }
+
+    @Test
+    fun sharkAndFeContractsStayIndependentOfEtherealOrdering() = runBlocking {
+        val fe = Fe000000Adapter()
+        val json = org.json.JSONObject()
+            .put("boost", 4)
+            .put("currentTab", "main")
+            .put("generators", org.json.JSONArray(listOf(1, 2)))
+            .put("lastUpdate", 99)
+            .put("prestigePower", 8)
+            .put("stars", "1.5e3")
+            .toString()
+        val wrapped = Fe000000Adapter.encodeSave(json)
+        val changed = Fe000000Adapter.encodeSave(org.json.JSONObject(json).put("stars", "9").toString())
+        assertEquals(SaveComparison.LIVE_AHEAD, fe.compare(changed, wrapped))
+        assertEquals(ProgressionClass.UNORDERED, fe.classifyProgress(changed, wrapped))
+
+        val shark = SharkIncrementalAdapter()
+        val payload = sharkPayload()
+        assertEquals(SaveComparison.MATCH, shark.compare(payload, payload))
+        assertEquals(ProgressionClass.EQUAL, shark.classifyProgress(payload, payload))
+        assertEquals(ProgressionClass.ADVANCED, shark.classifyProgress(payload, null))
     }
 
     @Test
@@ -155,6 +315,7 @@ class EtherealFarmAdapterTest {
         primary: String?,
         undo: String? = null,
         daily1: String? = null,
+        progress: String? = null,
     ): String = SaveEnvelope.encode(
         listOf(
             StorageSlot(EtherealFarmSave.PRIMARY, primary),
@@ -164,10 +325,37 @@ class EtherealFarmAdapterTest {
             StorageSlot(EtherealFarmSave.RECOVER, null),
             StorageSlot(EtherealFarmSave.DAILY1, daily1),
             StorageSlot(EtherealFarmSave.DAILY2, null),
+            StorageSlot(EtherealFarmProgress.KEY, progress),
         ),
     )
 
-    private fun modern(version: Int, ticks: Int): String {
+    private fun measured(
+        ticks: String,
+        runtime: String,
+        start: String = "1700000000",
+        tree: String = "2",
+        tree2: String = "1",
+        planted: String = "3",
+        resets: String = "0",
+        paused: Boolean = false,
+        body: Char = 'A',
+    ): String {
+        val code = EtherealFarmProgress.ticksCode(ticks.toBigInteger())
+        val progress = org.json.JSONObject()
+            .put("v", 1)
+            .put("start", start)
+            .put("ticks", ticks)
+            .put("runtime", runtime)
+            .put("tree", tree)
+            .put("tree2", tree2)
+            .put("planted", planted)
+            .put("resets", resets)
+            .put("paused", paused)
+            .toString()
+        return envelope(modern(525445, code, body), progress = progress)
+    }
+
+    private fun modern(version: Int, ticks: Int, body: Char = 'A'): String {
         val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         val header = "EF" +
             alphabet[(version shr 18) and 63] +
@@ -175,7 +363,21 @@ class EtherealFarmAdapterTest {
             alphabet[(version shr 6) and 63] +
             alphabet[version and 63] +
             alphabet[ticks]
-        return header + "A".repeat(15)
+        return header + body.toString().repeat(15)
+    }
+
+    private fun sharkPayload(): String {
+        val json = org.json.JSONObject()
+            .put("VERSION", 3)
+            .put("feature", 4)
+            .put("totalTimePlayed", 345_600)
+            .put("shark_level", org.json.JSONObject().put("s", 1).put("e", 20).put("c", org.json.JSONArray().put(1)))
+            .put("total_fish", org.json.JSONObject().put("s", 1).put("e", 15).put("c", org.json.JSONArray().put(1)))
+            .put("prestige", org.json.JSONObject().put("times", 2))
+            .put("core", org.json.JSONObject().put("times", 1))
+            .put("humanoid", org.json.JSONObject().put("times", 0))
+            .put("singularity", org.json.JSONObject().put("first", false))
+        return java.util.Base64.getEncoder().encodeToString(json.toString().toByteArray(Charsets.UTF_8))
     }
 
     private fun legacyTooOld(): String = "EFABHA" + "A".repeat(16)

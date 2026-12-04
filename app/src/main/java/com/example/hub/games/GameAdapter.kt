@@ -227,6 +227,14 @@ interface GameAdapter {
     suspend fun runtimeVerdict(webView: WebView, importedPayload: String): RuntimeVerdict =
         if (acceptsRuntime(webView, importedPayload)) RuntimeVerdict.ACCEPTED else RuntimeVerdict.REJECTED
 
+    /**
+     * Whether the document that just finished loaded the intended checkpoint.
+     * The default accepts. A game that creates a fresh state when its key is
+     * missing overrides this and rejects that start.
+     */
+    suspend fun confirmNativeLoad(webView: WebView, intendedPayload: String?): RuntimeVerdict =
+        RuntimeVerdict.ACCEPTED
+
     fun compare(livePayload: String?, storedPayload: String?): SaveComparison {
         val storedStanding = summarize(storedPayload).standing
         if (storedStanding == SaveStanding.ABSENT) return SaveComparison.NO_SNAPSHOT

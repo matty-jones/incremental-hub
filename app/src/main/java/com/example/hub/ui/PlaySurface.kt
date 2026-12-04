@@ -61,6 +61,7 @@ fun PlaySurface(
     val reloadEpoch by controller.reloadEpoch.collectAsState()
     val loadToken by controller.loadToken.collectAsState()
     val presentationEpoch by controller.presentationEpoch.collectAsState()
+    val navigationEpoch by controller.navigationEpoch.collectAsState()
     val diagnostic by controller.diagnostic.collectAsState()
     val inspectedSequence by controller.inspectedSequence.collectAsState()
     val vaultPlan by controller.vaultPlan.collectAsState()
@@ -165,10 +166,13 @@ fun PlaySurface(
                             pageZoomPercent = zoom.pageZoomPercent,
                             pageScaleMode = pageScaleMode,
                             presentationEpoch = presentationEpoch,
+                            navigationEpoch = navigationEpoch,
                             documentGate = controller.documentGate,
                             onTakeRetained = controller::takeRetainedWebView,
                             onWebViewCreated = controller::registerWebView,
-                            onPageFinished = controller::onMainFrameFinished,
+                            onPageFinished = { url, token, epoch ->
+                                controller.onMainFrameFinished(url, token, epoch)
+                            },
                             onMainFrameError = controller::onMainFrameFailed,
                             onResourceDiagnostic = { severity, message ->
                                 controller.recordDiagnostic(severity, "network", message)

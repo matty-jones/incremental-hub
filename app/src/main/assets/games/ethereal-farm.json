@@ -100,7 +100,7 @@
     {
       "type": "live-html",
       "url": "https://lodev.org/etherealfarm/",
-      "observed": "The live document sets localstorageNameHTML to ef_state and then loads minified.js. saveNow and state are not page globals. #settings_button opens the menu and #settings_save writes the primary key."
+      "observed": "The live document sets localstorageNameHTML to ef_state and then loads minified.js. saveNow and state are not page globals. The minified save function is identified by its source and called directly. Automatic capture does not open the settings menu."
     }
   ]
 }

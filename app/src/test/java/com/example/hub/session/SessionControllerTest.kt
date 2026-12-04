@@ -12,6 +12,8 @@ import com.example.hub.database.SnapshotOrigins
 import com.example.hub.database.SnapshotReasons
 import com.example.hub.database.SnapshotRecord
 import com.example.hub.games.EnvelopeProbeAdapter
+import com.example.hub.games.EtherealFarmProgress
+import com.example.hub.games.EtherealFarmSave
 import com.example.hub.games.Fe000000Adapter
 import com.example.hub.games.GameAdapter
 import com.example.hub.games.SharkIncrementalAdapter
@@ -4194,6 +4196,378 @@ class SessionControllerTest {
             snapshotPayload = payload,
             lastCaptureSuccessAtMillis = playedAt,
         )
+    }
+
+    @Test
+    fun etherealColdStartCanStoreAMeasuredFreshSave() = runTest {
+        val fresh = etherealMeasured("0", "0", start = "1700001000", tree = "0", tree2 = "0", planted = "0", resets = "0")
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Empty },
+            capture = { _, _ -> fresh },
+        )
+        session.open("ethereal-farm")
+        assertEquals(SessionState.Opening, session.state.value)
+        finishEthereal(session)
+        assertEquals(SessionState.Playing, session.state.value)
+        session.requestCapture()
+        assertEquals(fresh, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertNull(session.sessionError.value)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealWarmStartResumesWithoutRestoreOrCapture() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        var restores = 0
+        var captures = 0
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            capture = { _, _ ->
+                captures += 1
+                stored
+            },
+            restore = { _, _, _ ->
+                restores += 1
+                true
+            },
+        )
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertEquals(SessionState.Playing, session.state.value)
+        assertEquals(0, restores)
+        assertEquals(0, captures)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertNull(session.sessionError.value)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealMissingLiveSaveDoesNotOpenOrReplaceTheCheckpoint() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Empty })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertFalse(session.sessionError.value!!.contains("cannot tell which copy is ahead"))
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealSameBucketWithoutCountersOpensWithoutReplacingTheCheckpoint() = runTest {
+        val stored = etherealHeaderEnvelope(4, 'A')
+        val live = etherealHeaderEnvelope(4, 'B')
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(live) })
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertEquals(SessionState.Playing, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertNull(session.sessionError.value)
+        val diagnostic = session.diagnostic.value!!
+        assertFalse(diagnostic.ambiguous)
+        assertTrue(diagnostic.note.contains("cannot measure"))
+        assertFalse(diagnostic.note.contains("cannot tell which copy is ahead"))
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealFreshGameDoesNotReplaceAProgressedCheckpoint() = runTest {
+        val stored = etherealMeasured("500", "100")
+        val fresh = etherealMeasured(
+            "0", "0",
+            start = "1700001000",
+            tree = "0",
+            tree2 = "0",
+            planted = "0",
+            resets = "0",
+            body = 'B',
+        )
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(fresh) })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        val error = session.sessionError.value!!
+        assertTrue(error.contains("behind"))
+        assertFalse(error.contains("cannot tell which copy is ahead"))
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealDifferentGameIsNotReportedAsAFailedRestore() = runTest {
+        val stored = etherealMeasured("500", "100", start = "1700000000")
+        val imported = etherealMeasured("900", "200", start = "1700005000", body = 'C')
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(imported) })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        val error = session.sessionError.value!!
+        assertTrue(error.contains("not comparable"))
+        assertFalse(error.contains("cannot tell which copy is ahead"))
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealZeroProgressionOpensAndKeepsTheCheckpoint() = runTest {
+        val stored = etherealMeasured("500", "100", body = 'A')
+        val live = etherealMeasured("500", "100", body = 'B')
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(live) })
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertEquals(SessionState.Playing, session.state.value)
+        assertNull(session.sessionError.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealOfflineAdvanceIsStoredAndAFailedCaptureIsNot() = runTest {
+        val stored = etherealMeasured("500", "100")
+        val ahead = etherealMeasured("800", "140", body = 'B')
+        dao.upsert(etherealInstance(stored))
+        var fail = false
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(ahead) },
+            capture = { _, _ -> if (fail) null else ahead },
+        )
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertEquals(SessionState.Playing, session.state.value)
+        session.requestCapture()
+        assertEquals(ahead, dao.get("ethereal-farm")!!.snapshotPayload)
+        fail = true
+        session.requestCapture()
+        assertEquals(ahead, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertEquals(SessionState.Playing, session.state.value)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealCaptureOfAFreshGameDoesNotOverwriteTheCheckpoint() = runTest {
+        val stored = etherealMeasured("500", "100")
+        val fresh = etherealMeasured(
+            "0", "0",
+            start = "1700001000",
+            tree = "0",
+            tree2 = "0",
+            planted = "0",
+            resets = "0",
+            body = 'B',
+        )
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            capture = { _, _ -> fresh },
+        )
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        session.requestCapture()
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealDelayedReadinessStillKeepsTheCheckpoint() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        var calls = 0
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            readiness = { _, _ ->
+                calls += 1
+                calls >= 2
+            },
+        )
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertTrue(calls >= 2)
+        assertEquals(SessionState.Playing, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealBackgroundDuringOpeningDoesNotCapture() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        var captures = 0
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            capture = { _, _ ->
+                captures += 1
+                error("capture during opening")
+            },
+        )
+        session.open("ethereal-farm")
+        session.registerWebView(WebView(ApplicationProvider.getApplicationContext()))
+        session.onMainFrameFinished("https://lodev.org/etherealfarm/")
+        assertEquals(SessionState.Opening, session.state.value)
+        session.requestBackground()
+        assertEquals(SessionState.Opening, session.state.value)
+        assertEquals(0, captures)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealRelaunchIgnoresThePreviousSessionsFinish() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        session.open("ethereal-farm")
+        val epoch = session.navigationEpoch.value
+        session.close()
+        assertTrue(session.navigationEpoch.value > epoch)
+        session.open("ethereal-farm")
+        session.registerWebView(WebView(ApplicationProvider.getApplicationContext()))
+        val url = "https://lodev.org/etherealfarm/"
+        session.onMainFrameFinished(url, finishToken = session.loadToken.value, seenEpoch = epoch)
+        assertEquals(SessionState.Opening, session.state.value)
+        assertTrue(session.diagnosticEvents.value.any { it.message.contains("Ignored stale navigation") })
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.onMainFrameFinished(url)
+        session.onMainFrameFinished(url)
+        assertEquals(SessionState.Playing, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun sharkEqualSaveStillOpensAndFeKeepsItsOwnComparison() = runTest {
+        val sharkSave = progressedSharkPayload()
+        dao.upsert(progressedInstance(sharkSave, playedAt = 20L))
+        val shark = controllerWithoutDocumentHook(
+            readiness = { _, _ -> true },
+            peek = { _, _ -> PeekOutcome.Value(sharkSave) },
+        )
+        shark.open("shark-incremental")
+        shark.registerWebView(WebView(ApplicationProvider.getApplicationContext()))
+        shark.onMainFrameFinished("https://mrredshark77.github.io/shark-incremental/")
+        shark.onMainFrameFinished("https://mrredshark77.github.io/shark-incremental/")
+        assertEquals(SessionState.Playing, shark.state.value)
+        assertEquals(sharkSave, dao.get("shark-incremental")!!.snapshotPayload)
+        assertNull(shark.sessionError.value)
+        shark.forceCloseForTest()
+
+        val json = JSONObject()
+            .put("boost", 4)
+            .put("currentTab", "main")
+            .put("generators", JSONArray(listOf(1, 2)))
+            .put("lastUpdate", 99)
+            .put("prestigePower", 8)
+            .put("stars", "1.5e3")
+        val wrapped = Fe000000Adapter.encodeSave(json.toString())
+        val changed = Fe000000Adapter.encodeSave(JSONObject(json.toString()).put("stars", "9").toString())
+        dao.upsert(
+            GameInstance(
+                gameId = "fe000000",
+                profileName = "hub-game-fe000000",
+                sessionIdentity = "fe-session",
+                lastPlayedAtMillis = 20L,
+                lastCaptureAtMillis = 20L,
+                snapshotPayload = wrapped,
+                lastCaptureSuccessAtMillis = 20L,
+            ),
+        )
+        val fe = controllerWithoutDocumentHook(
+            readiness = { _, _ -> true },
+            peek = { _, _ -> PeekOutcome.Value(changed) },
+        )
+        fe.open("fe000000")
+        fe.registerWebView(WebView(ApplicationProvider.getApplicationContext()))
+        fe.onMainFrameFinished("https://dan-simon.github.io/misc/fe000000/")
+        fe.onMainFrameFinished("https://dan-simon.github.io/misc/fe000000/")
+        assertEquals(SessionState.Playing, fe.state.value)
+        assertEquals(wrapped, dao.get("fe000000")!!.snapshotPayload)
+        assertFalse(fe.diagnostic.value!!.note.contains("cannot measure which Ethereal Farm"))
+        fe.forceCloseForTest()
+    }
+
+    private fun etherealSession(
+        peek: suspend (WebView, com.example.hub.games.GameAdapter) -> PeekOutcome,
+        readiness: suspend (WebView, com.example.hub.games.GameAdapter) -> Boolean = { _, _ -> true },
+        capture: (suspend (WebView?, com.example.hub.games.GameAdapter) -> String?)? = null,
+        restore: (suspend (WebView, com.example.hub.games.GameAdapter, String) -> Boolean)? = null,
+    ): SessionController {
+        registry.injectGame(StubGame("ethereal-farm", "https://lodev.org/etherealfarm/"))
+        return controllerWithoutDocumentHook(
+            readiness = readiness,
+            peek = peek,
+            capture = capture,
+            restore = restore,
+        )
+    }
+
+    private fun finishEthereal(session: SessionController, times: Int = 2) {
+        session.registerWebView(WebView(ApplicationProvider.getApplicationContext()))
+        repeat(times) {
+            session.onMainFrameFinished("https://lodev.org/etherealfarm/")
+        }
+    }
+
+    private fun etherealInstance(payload: String) = GameInstance(
+        gameId = "ethereal-farm",
+        profileName = "hub-game-ethereal-farm",
+        sessionIdentity = "ethereal-session",
+        lastPlayedAtMillis = 20L,
+        lastCaptureAtMillis = 20L,
+        snapshotPayload = payload,
+        lastCaptureSuccessAtMillis = 20L,
+    )
+
+    private fun etherealMeasured(
+        ticks: String,
+        runtime: String,
+        start: String = "1700000000",
+        tree: String = "2",
+        tree2: String = "1",
+        planted: String = "3",
+        resets: String = "0",
+        body: Char = 'A',
+    ): String {
+        val code = EtherealFarmProgress.ticksCode(ticks.toBigInteger())
+        val progress = JSONObject()
+            .put("v", 1)
+            .put("start", start)
+            .put("ticks", ticks)
+            .put("runtime", runtime)
+            .put("tree", tree)
+            .put("tree2", tree2)
+            .put("planted", planted)
+            .put("resets", resets)
+            .put("paused", false)
+            .toString()
+        return etherealEnvelope(etherealHeader(code, body), progress)
+    }
+
+    private fun etherealHeaderEnvelope(ticksCode: Int, body: Char): String =
+        etherealEnvelope(etherealHeader(ticksCode, body), progress = null)
+
+    private fun etherealEnvelope(primary: String, progress: String?): String = SaveEnvelope.encode(
+        listOf(
+            StorageSlot(EtherealFarmSave.PRIMARY, primary),
+            StorageSlot(EtherealFarmProgress.KEY, progress),
+        ),
+    )
+
+    private fun etherealHeader(ticksCode: Int, body: Char): String {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val version = 525445
+        val header = "EF" +
+            alphabet[(version shr 18) and 63] +
+            alphabet[(version shr 12) and 63] +
+            alphabet[(version shr 6) and 63] +
+            alphabet[version and 63] +
+            alphabet[ticksCode]
+        return header + body.toString().repeat(15)
     }
 
     private fun controllerWithoutDocumentHook(

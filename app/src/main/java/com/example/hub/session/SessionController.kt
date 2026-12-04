@@ -1049,8 +1049,12 @@ class SessionController(
         }
     }
 
-    fun onMainFrameFinished(url: String, finishToken: Int = _loadToken.value) {
-        scope.launch { handleDocument(url, finishToken) }
+    fun onMainFrameFinished(
+        url: String,
+        finishToken: Int = _loadToken.value,
+        seenEpoch: Int = _navigationEpoch.value,
+    ) {
+        scope.launch { handleDocument(url, finishToken, seenEpoch) }
     }
 
     fun onMainFrameFailed(message: String) {
@@ -1169,8 +1173,20 @@ class SessionController(
 
     internal val isCaptureCadenceActive: Boolean get() = captureJob?.isActive == true
 
-    private suspend fun handleDocument(url: String, finishToken: Int) {
+    private suspend fun handleDocument(
+        url: String,
+        finishToken: Int,
+        seenEpoch: Int = _navigationEpoch.value,
+    ) {
         if (url.isBlank() || url == "about:blank") return
+        if (seenEpoch != _navigationEpoch.value) {
+            recordDiagnostic(
+                DiagnosticSeverity.INFO,
+                "navigation",
+                "Ignored stale navigation epoch=$seenEpoch current=${_navigationEpoch.value} url=$url",
+            )
+            return
+        }
         val work = mutex.withLock {
             if (_state.value !is SessionState.Opening) return
             // Stale peek finishes that arrive after beginGameLoad bumped the token.
@@ -1194,7 +1210,7 @@ class SessionController(
                 return
             }
             if (handlingDocument) {
-                pendingFinish = PendingFinish(url, finishToken)
+                pendingFinish = PendingFinish(url, finishToken, seenEpoch)
                 recordDiagnostic(
                     DiagnosticSeverity.INFO,
                     "navigation",
@@ -1246,7 +1262,7 @@ class SessionController(
                 pendingFinish = null
             }
             if (replay != null) {
-                handleDocument(replay.url, replay.finishToken)
+                handleDocument(replay.url, replay.finishToken, replay.seenEpoch)
             }
         }
     }
@@ -1314,11 +1330,18 @@ class SessionController(
         } else {
             null
         }
+        val storedSummary = work.adapter.summarize(stored)
         val classifierRejects = milestone == ProgressionClass.REGRESSED ||
             milestone == ProgressionClass.INCOMPARABLE ||
             milestone == ProgressionClass.INVALID
         val sharkUnordered = work.gameId == "shark-incremental" &&
             milestone == ProgressionClass.UNORDERED
+        val etherealUnmeasured = work.gameId == "ethereal-farm" &&
+            milestone == ProgressionClass.UNORDERED &&
+            comparison == SaveComparison.INCONCLUSIVE &&
+            outcome !is PeekOutcome.Failed &&
+            liveSummary.standing != SaveStanding.INVALID &&
+            storedSummary.standing != SaveStanding.INVALID
         val sharkResume = work.gameId == "shark-incremental" &&
             (
                 milestone == ProgressionClass.EQUAL ||
@@ -1332,7 +1355,8 @@ class SessionController(
             if (work.gameId == "shark-incremental") {
                 sharkResume
             } else {
-                shouldResumeLive(comparison) ||
+                etherealUnmeasured ||
+                    shouldResumeLive(comparison) ||
                     milestone == ProgressionClass.EQUAL ||
                     milestone == ProgressionClass.ADVANCED
             }
@@ -1342,10 +1366,10 @@ class SessionController(
                 pinCopy(work.gameId, work.adapter, pointer, SnapshotReasons.DIAGNOSTIC_BACKUP)
             }
         }
-        val storedSummary = work.adapter.summarize(stored)
         val backupReady = (snapshotDao?.countPinned(work.gameId, SnapshotReasons.DIAGNOSTIC_BACKUP) ?: 0) > 0
         val liveNonEmpty = !livePayload.isNullOrBlank()
-        val ambiguous = liveNonEmpty && !sharkUnordered &&
+        val etherealConflict = work.gameId == "ethereal-farm" && classifierRejects
+        val ambiguous = liveNonEmpty && !sharkUnordered && !etherealUnmeasured && !etherealConflict &&
             (
                 comparison == SaveComparison.INCONCLUSIVE ||
                     milestone == ProgressionClass.INCOMPARABLE ||
@@ -1360,6 +1384,9 @@ class SessionController(
             ?.lastOrNull { it.reason == SnapshotReasons.DIAGNOSTIC_BACKUP && it.payload == livePayload }
             ?.capturedAtMillis
         val note = when {
+            shouldPlay && etherealUnmeasured ->
+                "Hub cannot measure which Ethereal Farm copy has more progress, " +
+                    "so the game was opened and the saved copy was kept."
             shouldPlay && milestone == ProgressionClass.UNORDERED ->
                 "Hub cannot order this save, so it was opened without replacing the protected copy."
             ambiguous ->
@@ -1446,9 +1473,12 @@ class SessionController(
             return
         }
         val settledProbe = productionDocumentProbe(work)
+        val nativeRejected = ready && rejectUnverifiedNativeLoad(work)
         val continueWatch = mutex.withLock {
             if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) return
-            if (ready) {
+            if (nativeRejected) {
+                false
+            } else if (ready) {
                 transitionTo(SessionState.Playing, work.gameId)
                 Log.d(TAG, "handleDocument: Playing ${work.gameId} url=${work.url}")
                 loadTimeline.append(
@@ -1493,10 +1523,14 @@ class SessionController(
                 Log.e(TAG, "readiness watch failed", e)
                 false
             }
+            val nativeRejected = ready &&
+                openStep == OpenStep.LOAD_GAME &&
+                rejectUnverifiedNativeLoad(work)
             mutex.withLock {
                 if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) {
                     return@withLock
                 }
+                if (nativeRejected) return@withLock
                 if (ready && openStep == OpenStep.LOAD_GAME) {
                     transitionTo(SessionState.Playing, work.gameId)
                     return@withLock
@@ -1517,6 +1551,34 @@ class SessionController(
                 transitionTo(SessionState.RecoveryRequired, work.gameId)
             }
         }
+    }
+
+    /**
+     * Stops play when the loaded document is a fresh or older game than the
+     * checkpoint. Unit tests that inject peek or readiness hooks skip the page.
+     */
+    private suspend fun rejectUnverifiedNativeLoad(work: ReadyWork): Boolean {
+        if (peekClient != null || readinessCheck != null) return false
+        val intended = chosenPayload
+        if (intended.isNullOrBlank()) return false
+        val verdict = try {
+            work.adapter.confirmNativeLoad(work.view, intended)
+        } catch (e: Exception) {
+            Log.e(TAG, "native load check failed", e)
+            RuntimeVerdict.DEFERRED
+        }
+        if (verdict != RuntimeVerdict.REJECTED) return false
+        val note =
+            "The game started without the saved checkpoint, so it was not kept running. The saved copy was kept."
+        mutex.withLock {
+            if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) return false
+            rememberFailure(work, note)
+            recordDiagnostic(DiagnosticSeverity.WARNING, "restore", note)
+            _sessionError.value = note
+            setCaptureSuppressed(true)
+            transitionTo(SessionState.RecoveryRequired, work.gameId)
+        }
+        return true
     }
 
     /**
@@ -4198,5 +4260,6 @@ class SessionController(
     private data class PendingFinish(
         val url: String,
         val finishToken: Int,
+        val seenEpoch: Int,
     )
 }
