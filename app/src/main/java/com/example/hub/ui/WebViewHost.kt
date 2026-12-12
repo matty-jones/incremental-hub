@@ -26,10 +26,14 @@ import com.example.hub.games.TrimpsLayout
 import com.example.hub.games.unwrapJsResult
 import com.example.hub.session.DiagnosticSeverity
 import com.example.hub.session.DocumentGate
+import com.example.hub.session.NavClaim
+import com.example.hub.session.NavEvent
 import com.example.hub.session.SessionState
 import com.example.hub.session.StorageBootstrap
+import com.example.hub.session.attributeNavigation
 import com.example.hub.session.classifyResourceFailure
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 private const val TAG = "WebViewHost"
@@ -47,9 +51,8 @@ internal fun isMainFrameRequest(request: WebResourceRequest): Boolean = request.
 /**
  * Hosts one WebView for the active session.
  *
- * Each [WebView.loadUrl] stamps [Slot.appliedLoadToken] before navigation starts.
- * [onPageStarted] copies that into [Slot.finishToken] so [onPageFinished] reports
- * the token of the document that began loading, not a later navigation.
+ * Each [WebView.loadUrl] appends a [NavClaim] before navigation starts.
+ * Page callbacks attribute that claim. A later load does not relabel an older callback.
  */
 @Composable
 fun WebViewHost(
@@ -67,7 +70,8 @@ fun WebViewHost(
     documentGate: DocumentGate,
     onTakeRetained: () -> WebView?,
     onWebViewCreated: (WebView) -> Unit,
-    onPageFinished: (url: String, finishToken: Int, navigationEpoch: Int) -> Unit,
+    onPageFinished: (url: String, finishToken: Int, navigationEpoch: Int, navigationId: Long) -> Unit,
+    onNavigationTrace: (String) -> Unit,
     onMainFrameError: (String) -> Unit,
     onResourceDiagnostic: (DiagnosticSeverity, String) -> Unit,
     onExplicitLoad: (String) -> Unit,
@@ -120,7 +124,9 @@ fun WebViewHost(
                         appliedTextZoom = textZoomPercent,
                         gameId = gameId,
                         navigationEpoch = navigationEpoch,
+                        instanceId = NEXT_INSTANCE.getAndIncrement(),
                     )
+                    slot.onTrace = onNavigationTrace
                     tag = slot
                     bindLayoutBridge(this, slot)
                     ensureLayoutListener(this)
@@ -136,20 +142,17 @@ fun WebViewHost(
                             view: WebView,
                             request: WebResourceRequest,
                         ): WebResourceResponse? {
-                            if (!StorageBootstrap.shouldServe(
-                                    documentGate.phase,
-                                    request.url.toString(),
-                                    documentGate.launchUrl,
-                                    request.isForMainFrame,
+                            val spec = documentGate.current()
+                            val mainFrame = request.isForMainFrame
+                            val serve = StorageBootstrap.shouldServe(spec, request.url.toString(), mainFrame)
+                            if (mainFrame) {
+                                onNavigationTrace(
+                                    "intercept main=true serve=$serve doc=${spec.document} nav=${spec.navigationId} " +
+                                        "url=${request.url}",
                                 )
-                            ) {
-                                return null
                             }
-                            val html = StorageBootstrap.document(
-                                documentGate.phase,
-                                documentGate.storageKey,
-                                documentGate.payload,
-                            )
+                            if (!serve) return null
+                            val html = StorageBootstrap.document(spec.phase, spec.storageKey, spec.payload)
                             return WebResourceResponse(
                                 "text/html",
                                 "utf-8",
@@ -162,11 +165,9 @@ fun WebViewHost(
 
                         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                             val current = view.tag as? Slot ?: return
-                            current.finishToken = current.appliedLoadToken
-                            Log.d(
-                                TAG,
-                                "WebViewHost: onPageStarted url=$url token=${current.finishToken} gameId=$gameId",
-                            )
+                            val claim = acceptClaim(current, url, NavEvent.STARTED)
+                            Log.d(TAG, "WebViewHost: onPageStarted url=$url claim=${claim?.navigationId} gameId=$gameId")
+                            if (claim == null || StorageBootstrap.isBootstrapUrl(url)) return
                             if (isSharkUrl(url)) {
                                 view.evaluateJavascript(sharkDocumentStartScript(), null)
                             } else if (isEtherealUrl(url)) {
@@ -174,19 +175,25 @@ fun WebViewHost(
                             }
                         }
 
+                        override fun onPageCommitVisible(view: WebView, url: String) {
+                            val current = view.tag as? Slot ?: return
+                            acceptClaim(current, url, NavEvent.COMMITTED)
+                        }
+
                         override fun onPageFinished(view: WebView, url: String) {
                             val current = view.tag as? Slot
-                            val token = current?.finishToken ?: -1
-                            val epoch = current?.navigationEpoch ?: -1
-                            Log.d(TAG, "WebViewHost: onPageFinished url=$url token=$token gameId=$gameId")
-                            if (current != null) {
+                            val claim = if (current == null) null else acceptClaim(current, url, NavEvent.FINISHED)
+                            Log.d(TAG, "WebViewHost: onPageFinished url=$url claim=${claim?.navigationId} gameId=$gameId")
+                            if (current != null && claim != null && !StorageBootstrap.isBootstrapUrl(url)) {
                                 current.layoutAppliedForUrl = null
                                 current.appliedPageZoom = -1
                                 current.appliedMode = null
                                 current.forceReconcile = true
                                 reconcilePresentation(view, current)
                             }
-                            if (url != "about:blank") onPageFinished(url, token, epoch)
+                            if (claim != null && url != "about:blank") {
+                                onPageFinished(url, claim.loadToken, claim.navigationEpoch, claim.navigationId)
+                            }
                         }
 
                         override fun onReceivedError(
@@ -238,7 +245,17 @@ fun WebViewHost(
                         WebViewCompat.setProfile(this, profileName!!)
                         slot.profileName = profileName
                         Log.d(TAG, "WebViewHost: bound profile '$profileName' before $launchUrl")
-                        navigate(this, slot, launchUrl!!, loadToken, navigationEpoch, "initial", onExplicitLoad)
+                        navigate(
+                            this,
+                            slot,
+                            documentGate,
+                            launchUrl!!,
+                            loadToken,
+                            navigationEpoch,
+                            "initial",
+                            onExplicitLoad,
+                            onNavigationTrace,
+                        )
                     }
                     onWebViewCreated(this)
                 }
@@ -274,17 +291,47 @@ fun WebViewHost(
                 WebViewCompat.setProfile(webView, profileName!!)
                 slot.profileName = profileName
                 Log.d(TAG, "WebViewHost: bound profile '$profileName' before $launchUrl")
-                navigate(webView, slot, launchUrl!!, loadToken, navigationEpoch, "initial", onExplicitLoad)
+                navigate(
+                    webView,
+                    slot,
+                    documentGate,
+                    launchUrl!!,
+                    loadToken,
+                    navigationEpoch,
+                    "initial",
+                    onExplicitLoad,
+                    onNavigationTrace,
+                )
             }
             if (slot.profileName != null && launchUrl != null && loadToken != slot.appliedLoadToken) {
-                navigate(webView, slot, launchUrl, loadToken, navigationEpoch, "load-token", onExplicitLoad)
+                navigate(
+                    webView,
+                    slot,
+                    documentGate,
+                    launchUrl,
+                    loadToken,
+                    navigationEpoch,
+                    "load-token",
+                    onExplicitLoad,
+                    onNavigationTrace,
+                )
             }
             if (slot.profileName != null &&
                 launchUrl != null &&
                 reloadEpoch != slot.appliedReloadEpoch &&
                 state is SessionState.Playing
             ) {
-                navigate(webView, slot, launchUrl, loadToken, navigationEpoch, "reload-epoch", onExplicitLoad)
+                navigate(
+                    webView,
+                    slot,
+                    documentGate,
+                    launchUrl,
+                    loadToken,
+                    navigationEpoch,
+                    "reload-epoch",
+                    onExplicitLoad,
+                    onNavigationTrace,
+                )
                 slot.appliedReloadEpoch = reloadEpoch
             }
         },
@@ -299,36 +346,86 @@ fun WebViewHost(
 private fun navigate(
     webView: WebView,
     slot: Slot,
-    url: String,
+    documentGate: DocumentGate,
+    fallbackUrl: String,
     loadToken: Int,
     navigationEpoch: Int,
     reason: String,
     onExplicitLoad: (String) -> Unit,
+    onNavigationTrace: (String) -> Unit,
 ) {
+    val spec = documentGate.current()
+    val url = spec.targetUrl.ifBlank { fallbackUrl }
     if (reason != "reload-epoch" &&
         slot.appliedLoadToken == loadToken &&
         slot.navigatedUrl == url
     ) {
         return
     }
-    if (isSharkUrl(url)) {
+    val gameUrl = spec.gameUrl.ifBlank { fallbackUrl }
+    if (isSharkUrl(gameUrl)) {
         prepareSharkViewport(webView)
         if (!slot.documentStartInstalled) {
-            slot.documentStartInstalled = installSharkDocumentStart(webView, url)
+            slot.documentStartInstalled = installSharkDocumentStart(webView, gameUrl)
         }
-    } else if (isEtherealUrl(url) && !slot.documentStartInstalled) {
-        slot.documentStartInstalled = installEtherealDocumentStart(webView, url)
+    } else if (isEtherealUrl(gameUrl) && !slot.documentStartInstalled) {
+        slot.documentStartInstalled = installEtherealDocumentStart(webView, gameUrl)
     }
     slot.layoutAppliedForUrl = null
     slot.appliedPageZoom = -1
-    // Stamp before loadUrl so onPageStarted/onPageFinished can attribute the document.
+    val claim = NavClaim(
+        navigationId = spec.navigationId,
+        loadToken = loadToken,
+        navigationEpoch = navigationEpoch,
+        webViewGeneration = spec.webViewGeneration,
+        url = url,
+        document = spec.document.name,
+    )
+    synchronized(slot.claims) { slot.claims.addLast(claim) }
     slot.appliedLoadToken = loadToken
     slot.finishToken = loadToken
     slot.navigationEpoch = navigationEpoch
     slot.navigatedUrl = url
-    Log.d(TAG, "WebViewHost: loadUrl reason=$reason token=$loadToken url=$url")
+    slot.onTrace = onNavigationTrace
+    val outcome = try {
+        webView.loadUrl(url)
+        "returned"
+    } catch (error: Throwable) {
+        "threw:${error.javaClass.simpleName}"
+    }
+    val message =
+        "loadUrl $outcome reason=$reason nav=${claim.navigationId} token=$loadToken " +
+            "epoch=$navigationEpoch doc=${claim.document} instance=${slot.instanceId} " +
+            "attached=${webView.isAttachedToWindow} size=${webView.width}x${webView.height} url=$url"
+    Log.d(TAG, "WebViewHost: $message")
     onExplicitLoad(reason)
-    webView.loadUrl(url)
+    onNavigationTrace(message)
+}
+
+private fun acceptClaim(slot: Slot, url: String, event: NavEvent): NavClaim? {
+    val decision = synchronized(slot.claims) {
+        val claims = slot.claims.toList()
+        val decision = attributeNavigation(claims, url, event)
+        val accepted = decision.claim
+        if (accepted != null) {
+            val index = slot.claims.indexOfLast { it.navigationId == accepted.navigationId && it.url == accepted.url }
+            if (index >= 0) slot.claims[index] = accepted
+        }
+        decision
+    }
+    val claim = decision.claim
+    if (claim == null) {
+        val reason = decision.staleReason ?: "unmatched"
+        slot.onTrace?.invoke(
+            "stale ${event.name.lowercase()} url=$url reason=$reason instance=${slot.instanceId}",
+        )
+        return null
+    }
+    slot.onTrace?.invoke(
+        "${event.name.lowercase()} nav=${claim.navigationId} token=${claim.loadToken} " +
+            "epoch=${claim.navigationEpoch} doc=${claim.document} instance=${slot.instanceId} url=$url",
+    )
+    return claim
 }
 
 private fun ensureLayoutListener(webView: WebView) {
@@ -356,6 +453,9 @@ private fun ensureLayoutListener(webView: WebView) {
             current.gaveUpHeight = -1
         }
         Log.d(TAG, "WebViewHost: size ${width}x$height; reconciling presentation without reload")
+        current.onTrace?.invoke(
+            "layout ${width}x$height attached=${view.isAttachedToWindow} instance=${current.instanceId}",
+        )
         view.post { reconcilePresentation(view as WebView, current) }
     }
     slot.listener = listener
@@ -805,6 +905,9 @@ private class Slot(
     var listener: View.OnLayoutChangeListener? = null,
     var gameId: String = "",
     var layoutBridge: LayoutReservationBridge? = null,
+    var instanceId: Int = 0,
+    var onTrace: ((String) -> Unit)? = null,
+    val claims: ArrayDeque<NavClaim> = ArrayDeque(),
 )
 
 private fun bindLayoutBridge(webView: WebView, slot: Slot) {
@@ -818,6 +921,8 @@ private fun bindLayoutBridge(webView: WebView, slot: Slot) {
     slot.layoutBridge = bridge
     webView.addJavascriptInterface(bridge, "hubLayout")
 }
+
+private val NEXT_INSTANCE = AtomicInteger(1)
 
 private const val MAX_PRESENTATION_RETRIES = 6
 private const val MAX_VIEWPORT_POLLS = 10

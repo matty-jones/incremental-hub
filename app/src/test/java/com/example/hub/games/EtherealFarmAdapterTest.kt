@@ -27,7 +27,7 @@ class EtherealFarmAdapterTest {
         val result = GameDefinitionValidator().validate(definition.readText())
         assertTrue(result.errors.joinToString(), result.valid)
         assertEquals("ethereal-farm-adapter", adapter.adapterId)
-        assertEquals("1.0.0", adapter.adapterVersion)
+        assertEquals("1.1.0", adapter.adapterVersion)
         assertTrue(adapter.usesSaveEnvelope)
         assertEquals(EtherealFarmSave.PRIMARY, adapter.storageKey)
         assertNull(adapter.qualificationFixture)
@@ -190,6 +190,30 @@ class EtherealFarmAdapterTest {
         )
         assertEquals(ProgressionClass.UNORDERED, adapter.classifyProgress(staleSidecar, left))
         assertNull(EtherealFarmProgress.describe(staleSidecar))
+        val primary = modern(525445, 4, 'D')
+        val wrongFingerprint = envelope(
+            primary,
+            progress = org.json.JSONObject()
+                .put("v", 2)
+                .put("sha256", "0".repeat(64))
+                .put("start", "1700000000")
+                .put("ticks", "500")
+                .put("runtime", "10")
+                .toString(),
+        )
+        assertEquals(ProgressionClass.UNORDERED, adapter.classifyProgress(wrongFingerprint, left))
+        assertNull(EtherealFarmProgress.describe(wrongFingerprint))
+        val legacy = envelope(
+            modern(525445, 4, 'E'),
+            progress = org.json.JSONObject()
+                .put("v", 1)
+                .put("start", "1700000000")
+                .put("ticks", "500")
+                .put("runtime", "10")
+                .toString(),
+        )
+        assertEquals(ProgressionClass.UNORDERED, adapter.classifyProgress(legacy, left))
+        assertNull(EtherealFarmProgress.describe(legacy))
     }
 
     @Test
@@ -232,40 +256,64 @@ class EtherealFarmAdapterTest {
                 dialogListKnown = true,
                 dialogUnsafe = false,
                 saveFunctions = 1,
-                autoSaveOk = true,
+                manual = false,
+                predicateCount = 1,
+                predicateValue = true,
+                predicateThrew = false,
                 measured = true,
             ),
         )
+        assertNull(
+            EtherealFarmProgress.captureBlock(false, true, false, 1, true, 0, false, false, true),
+        )
         assertEquals(
             "computing",
-            EtherealFarmProgress.captureBlock(true, true, false, 1, true, true),
+            EtherealFarmProgress.captureBlock(true, true, false, 1, false, 1, true, false, true),
         )
         assertEquals(
             "dialog",
-            EtherealFarmProgress.captureBlock(false, true, true, 1, true, true),
+            EtherealFarmProgress.captureBlock(false, true, true, 1, false, 1, true, false, true),
         )
         assertEquals(
             "dialog",
-            EtherealFarmProgress.captureBlock(false, false, false, 1, true, true),
+            EtherealFarmProgress.captureBlock(false, false, false, 1, false, 1, true, false, true),
         )
         assertEquals(
             "protected",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, false, true),
+            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 1, false, false, true),
         )
         assertEquals(
-            "protected",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, null, true),
+            "predicate-missing",
+            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 0, null, false, true),
+        )
+        assertEquals(
+            "predicate-ambiguous",
+            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 2, null, false, true),
+        )
+        assertEquals(
+            "predicate-error",
+            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 1, null, true, true),
         )
         assertEquals(
             "nosave",
-            EtherealFarmProgress.captureBlock(false, true, false, 0, true, true),
+            EtherealFarmProgress.captureBlock(false, true, false, 0, false, 1, true, false, true),
         )
         assertEquals(
             "unmeasured",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, true, false),
+            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 1, true, false, false),
         )
+        assertTrue(EtherealFarmAdapter.etherealSaveSource(EtherealFarmAdapter.BUNDLE_SAVE))
+        assertTrue(EtherealFarmAdapter.etherealGuardSource(EtherealFarmAdapter.BUNDLE_GUARD))
+        assertFalse(
+            EtherealFarmAdapter.etherealGuardSource(
+                "function MT(a){return a?Oz(a,io)>0?6:Oz(a,Ao)>0?5:Oz(a,Ap)>0||Oz(a,Iq)>0?4:0:7}",
+            ),
+        )
+        assertEquals(64, EtherealFarmAdapter.BUNDLE_SHA256.length)
         assertTrue(EtherealFarmAdapter.JS_BOOT_OBSERVER.contains("__hubEfBoot"))
-        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("guardFn"))
+        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("isGuard"))
+        assertTrue(EtherealFarmAdapter.jsCapture(manual = true).contains("var manual = true"))
+        assertFalse(EtherealFarmAdapter.jsCapture(manual = true).contains("settings_save"))
     }
 
     @Test
@@ -341,8 +389,10 @@ class EtherealFarmAdapterTest {
         body: Char = 'A',
     ): String {
         val code = EtherealFarmProgress.ticksCode(ticks.toBigInteger())
+        val primary = modern(525445, code, body)
         val progress = org.json.JSONObject()
-            .put("v", 1)
+            .put("v", 2)
+            .put("sha256", PayloadDigest.sha256(primary))
             .put("start", start)
             .put("ticks", ticks)
             .put("runtime", runtime)
@@ -352,7 +402,7 @@ class EtherealFarmAdapterTest {
             .put("resets", resets)
             .put("paused", paused)
             .toString()
-        return envelope(modern(525445, code, body), progress = progress)
+        return envelope(primary, progress = progress)
     }
 
     private fun modern(version: Int, ticks: Int, body: Char = 'A'): String {

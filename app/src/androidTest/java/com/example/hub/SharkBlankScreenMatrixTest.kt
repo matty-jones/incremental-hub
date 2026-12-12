@@ -88,9 +88,9 @@ class SharkBlankScreenMatrixTest {
     private class BootstrapThenGame(private val injectLayout: Boolean) : Scenario {
         override fun runOnce(): String? = withWebView { scenario, web ->
             val gate = DocumentGate().apply {
-                phase = DocumentPhase.PEEK
-                storageKey = "shark_inc_save"
                 launchUrl = LAUNCH
+                storageKey = "shark_inc_save"
+                phase = DocumentPhase.PEEK
             }
             val peekDone = CountDownLatch(1)
             scenario.onActivity {
@@ -99,16 +99,11 @@ class SharkBlankScreenMatrixTest {
                         view: WebView,
                         request: WebResourceRequest,
                     ): WebResourceResponse? {
-                        if (!StorageBootstrap.shouldServe(
-                                gate.phase,
-                                request.url.toString(),
-                                gate.launchUrl,
-                                request.isForMainFrame,
-                            )
-                        ) {
+                        val spec = gate.current()
+                        if (!StorageBootstrap.shouldServe(spec, request.url.toString(), request.isForMainFrame)) {
                             return null
                         }
-                        val html = StorageBootstrap.document(gate.phase, gate.storageKey, null)
+                        val html = StorageBootstrap.document(spec.phase, spec.storageKey, spec.payload)
                         return WebResourceResponse(
                             "text/html",
                             "utf-8",
@@ -123,7 +118,7 @@ class SharkBlankScreenMatrixTest {
                         if (gate.phase == DocumentPhase.PEEK) peekDone.countDown()
                     }
                 }
-                web.loadUrl(LAUNCH)
+                web.loadUrl(gate.current().targetUrl)
             }
             if (!peekDone.await(30, TimeUnit.SECONDS)) return@withWebView "peek-timeout"
             gate.phase = DocumentPhase.GAME

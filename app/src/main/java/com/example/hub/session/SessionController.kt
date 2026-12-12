@@ -23,6 +23,8 @@ import com.example.hub.database.SyncOutboxDao
 import com.example.hub.database.SyncOutboxEntry
 import com.example.hub.database.enqueueAcceptedSnapshot
 import com.example.hub.database.originForReason
+import com.example.hub.games.CaptureFreshness
+import com.example.hub.games.CapturePurpose
 import com.example.hub.games.EnvelopeDecode
 import com.example.hub.games.OfflineCapability
 import com.example.hub.games.OfflineSettlement
@@ -214,6 +216,16 @@ class SessionController(
 
     val documentGate = DocumentGate()
     private val journalStore = RestoreJournalStore(context)
+    private val diagnosticHistory = DiagnosticHistory(java.io.File(context.filesDir, "hub-diagnostics"))
+    private val _navigationStatus = MutableStateFlow("Opening")
+    val navigationStatus: StateFlow<String> = _navigationStatus.asStateFlow()
+    private val _archivedReport = MutableStateFlow(diagnosticHistory.latest())
+    val archivedReport: StateFlow<String?> = _archivedReport.asStateFlow()
+    private var navigationWatch: Job? = null
+    private var navigationRetries = 0
+    private var navigationWatchStarted = 0L
+    private var webViewInstanceId = 0
+    private var captureCompletedThisProcess = false
 
     private val scope = CoroutineScope(Dispatchers.Main + Job())
     private val mutex = Mutex()
@@ -448,6 +460,10 @@ class SessionController(
             inspectionProfileName = null
             _inspectedSequence.value = null
             gameDocumentLoads = 0
+            navigationRetries = 0
+            navigationWatch?.cancel()
+            navigationWatch = null
+            _navigationStatus.value = "Opening"
             documentGate.phase = DocumentPhase.PEEK
             documentGate.payload = null
             consoleBuffer.clear()
@@ -549,7 +565,7 @@ class SessionController(
                     )
                 }
                 when (attempt) {
-                    is CaptureAttempt.Saved -> publishManualSave(ManualSaveOutcome.SAVED, null)
+                    is CaptureAttempt.Saved -> publishManualSave(ManualSaveOutcome.SAVED, attempt.notice)
                     CaptureAttempt.Busy -> publishManualSave(
                         ManualSaveOutcome.BUSY,
                         "Save already in progress.",
@@ -920,7 +936,8 @@ class SessionController(
             return
         }
         webView = view
-        recordDiagnostic(DiagnosticSeverity.INFO, "webview", "WebView created.")
+        webViewInstanceId = System.identityHashCode(view)
+        recordDiagnostic(DiagnosticSeverity.INFO, "webview", "WebView created instance=$webViewInstanceId.")
         val pending = pendingDocumentUrl
         if (pending != null) {
             pendingDocumentUrl = null
@@ -989,6 +1006,206 @@ class SessionController(
         )
     }
 
+    fun onNavigationTrace(message: String) {
+        recordDiagnostic(DiagnosticSeverity.INFO, "navigation", message)
+        loadTimeline.append(
+            loadToken = _loadToken.value,
+            phase = documentGate.phase.name,
+            state = _state.value.toString(),
+            category = "navigation",
+            message = message,
+        )
+        if (message.startsWith("loadUrl returned") || message.startsWith("loadUrl threw")) {
+            armNavigationWatch()
+        }
+    }
+
+    private fun hooksReplaceNavigationWatch(): Boolean =
+        peekClient != null || readinessCheck != null || bootstrapConfirmTest != null
+
+    private fun armNavigationWatch() {
+        if (hooksReplaceNavigationWatch()) return
+        if (_state.value !is SessionState.Opening) return
+        navigationWatch?.cancel()
+        navigationWatchStarted = System.currentTimeMillis()
+        val watchedId = documentGate.current().navigationId
+        navigationWatch = scope.launch {
+            while (isActive) {
+                if (_state.value !is SessionState.Opening) return@launch
+                if (documentGate.current().navigationId != watchedId) return@launch
+                kotlinx.coroutines.delay(NavigationWatch.PROBE_INTERVAL_MS)
+                if (_state.value !is SessionState.Opening) return@launch
+                val observation = probeNavigation()
+                applyNavigationObservation(observation, System.currentTimeMillis() - navigationWatchStarted)
+            }
+        }
+    }
+
+    private suspend fun probeNavigation(): NavigationObservation {
+        val view = webView ?: return NavigationObservation.NAVIGATION_PENDING
+        val spec = documentGate.current()
+        val deferred = kotlinx.coroutines.CompletableDeferred<String?>()
+        val started = try {
+            view.evaluateJavascript(NavigationWatch.PROBE) { deferred.complete(it) }
+            true
+        } catch (e: Exception) {
+            recordDiagnostic(
+                DiagnosticSeverity.WARNING,
+                "navigation",
+                "JavaScript evaluation unavailable: ${e.javaClass.simpleName}",
+            )
+            false
+        }
+        if (!started) return NavigationObservation.JAVASCRIPT_UNAVAILABLE
+        val raw = kotlinx.coroutines.withTimeoutOrNull(2_000L) { deferred.await() }
+        val timedOut = raw == null
+        val text = unwrapJsResult(raw)
+        var observation = NavigationWatch.classify(text, spec.gameUrl, timedOut)
+        if (observation == NavigationObservation.GAME_LOADED_NOT_READY) {
+            val adapter = activeAdapter
+            val ready = if (adapter == null) {
+                false
+            } else {
+                try {
+                    kotlinx.coroutines.withTimeoutOrNull(1_500L) {
+                        adapter.awaitReady(view, 1_200L)
+                    } == true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (ready) observation = NavigationObservation.PLAYABLE
+        }
+        return observation
+    }
+
+    internal suspend fun applyNavigationObservationForTest(
+        observation: NavigationObservation,
+        elapsedMs: Long,
+    ) {
+        applyNavigationObservation(observation, elapsedMs)
+    }
+
+    private suspend fun applyNavigationObservation(observation: NavigationObservation, elapsedMs: Long) {
+        _navigationStatus.value = NavigationWatch.statusText(observation)
+        val spec = documentGate.current()
+        recordDiagnostic(
+            DiagnosticSeverity.INFO,
+            "navigation",
+            "watch ${observation.name} elapsed=$elapsedMs nav=${spec.navigationId} step=$openStep",
+        )
+        loadTimeline.append(
+            loadToken = _loadToken.value,
+            phase = spec.phase.name,
+            state = _state.value.toString(),
+            category = "navigation",
+            message = "watch ${observation.name} elapsed=$elapsedMs",
+        )
+        if (_state.value !is SessionState.Opening) return
+        when (observation) {
+            NavigationObservation.PLAYABLE -> if (openStep == OpenStep.LOAD_GAME) enterPlayableFromWatch()
+            NavigationObservation.NATIVE_OFFLINE_COMPUTING, NavigationObservation.RENDERER_FAILED -> Unit
+            else -> {
+                val budget = if (observation == NavigationObservation.GAME_LOADED_NOT_READY) {
+                    NavigationWatch.READY_BUDGET_MS
+                } else if (navigationRetries == 0) {
+                    NavigationWatch.PENDING_BUDGET_MS
+                } else {
+                    NavigationWatch.PENDING_BUDGET_MS
+                }
+                if (elapsedMs < budget) return
+                if (NavigationWatch.canReload(observation) && navigationRetries < 1 && canRetryNavigation()) {
+                    navigationRetries += 1
+                    navigationWatchStarted = System.currentTimeMillis()
+                    _navigationStatus.value = "The page did not finish loading. Trying once more."
+                    recordDiagnostic(
+                        DiagnosticSeverity.WARNING,
+                        "navigation",
+                        "navigation retry ${navigationRetries} step=$openStep",
+                    )
+                    retryNavigationLocked()
+                } else {
+                    failNavigation(observation)
+                }
+            }
+        }
+    }
+
+    private fun canRetryNavigation(): Boolean {
+        if (openStep != OpenStep.LOAD_GAME && openStep != OpenStep.DECIDE) return false
+        val profileName = _activeProfileName.value
+        if (activeAdapter?.usesSaveEnvelope == true && profileName != null && journalStore.unfinished(profileName)) {
+            val phase = runCatching { journalStore.read(profileName)?.phase }.getOrNull()
+            if (phase != JournalPhase.VERIFIED && phase != JournalPhase.POINTER_COMMITTED) return false
+        }
+        return true
+    }
+
+    private fun retryNavigationLocked() {
+        if (openStep == OpenStep.LOAD_GAME) {
+            val current = documentGate.current()
+            val nextId = current.navigationId + 1
+            documentGate.publish(
+                current.copy(
+                    navigationId = nextId,
+                    document = DocumentKind.GAME,
+                    syntheticUrl = null,
+                    payload = null,
+                ),
+            )
+        } else {
+            documentGate.phase = DocumentPhase.PEEK
+        }
+        _loadToken.value = _loadToken.value + 1
+    }
+
+    private suspend fun enterPlayableFromWatch() {
+        val view = webView ?: return
+        val adapter = activeAdapter ?: return
+        val gameId = _activeGameId.value ?: return
+        val work = ReadyWork(gameId, adapter, view, _launchUrl.value.orEmpty(), _loadToken.value)
+        if (rejectUnverifiedNativeLoad(work)) return
+        mutex.withLock {
+            if (_state.value !is SessionState.Opening || openStep != OpenStep.LOAD_GAME) return
+            if (_activeGameId.value != gameId) return
+            transitionTo(SessionState.Playing, gameId)
+            recordDiagnostic(
+                DiagnosticSeverity.INFO,
+                "navigation",
+                "Playable without a page-finished callback.",
+            )
+            _navigationStatus.value = NavigationWatch.statusText(NavigationObservation.PLAYABLE)
+        }
+    }
+
+    private suspend fun failNavigation(observation: NavigationObservation) {
+        val note = NavigationWatch.failureNote(observation)
+        mutex.withLock {
+            if (_state.value !is SessionState.Opening) return
+            val gameId = _activeGameId.value ?: return
+            _sessionError.value = note
+            val current = _diagnostic.value
+            _diagnostic.value = current?.copy(note = note, recoverAllowed = false) ?: SaveDiagnostic(
+                comparison = SaveComparison.INCONCLUSIVE,
+                liveDetail = "Unavailable",
+                liveBytes = 0,
+                storedDetail = "Unavailable",
+                storedBytes = 0,
+                history = emptyList(),
+                note = note,
+                backupReady = false,
+                recoverAllowed = false,
+            )
+            val report = diagnosticReport() + "\nnavigationFailure=${observation.name}\n"
+            diagnosticHistory.store(report)
+            _archivedReport.value = report
+            loadTimeline.freeze(report)
+            _blankScreenReport.value = report
+            recordDiagnostic(DiagnosticSeverity.WARNING, "navigation", note)
+            transitionTo(SessionState.RecoveryRequired, gameId)
+        }
+    }
+
     fun recordDiagnostic(severity: DiagnosticSeverity, category: String, message: String) {
         val event = DiagnosticEvent(
             atMillis = System.currentTimeMillis(),
@@ -1016,10 +1233,18 @@ class SessionController(
             appendLine("url=${_launchUrl.value ?: "none"}")
             appendLine("committedUrl=${view?.url ?: "none"}")
             appendLine("profile=${_activeProfileName.value ?: "none"}")
+            val spec = documentGate.current()
+            appendLine("sessionId=${spec.sessionId.ifBlank { "none" }}")
             appendLine("loadToken=${_loadToken.value}")
             appendLine("reloadEpoch=${_reloadEpoch.value}")
             appendLine("webViewGeneration=${_webViewGeneration.value}")
-            appendLine("documentPhase=${documentGate.phase}")
+            appendLine("webViewInstance=$webViewInstanceId")
+            appendLine("navigationId=${spec.navigationId}")
+            appendLine("navigationEpoch=${_navigationEpoch.value}")
+            appendLine("documentPhase=${spec.phase}")
+            appendLine("document=${spec.document}")
+            appendLine("targetUrl=${spec.targetUrl.ifBlank { "none" }}")
+            appendLine("navigationStatus=${_navigationStatus.value}")
             appendLine("openStep=$openStep")
             appendLine("launchMode=$launchMode")
             appendLine("gameDocumentLoads=$gameDocumentLoads")
@@ -1043,7 +1268,15 @@ class SessionController(
             _diagnosticEvents.value.forEach { event ->
                 appendLine("  ${event.atMillis} ${event.severity} ${event.category}: ${event.message}")
             }
-            appendLine("continuity=${continuityFor(activityRecreated = false, webViewRetained = webView != null, captureCompleted = false)}")
+            appendLine(
+                "continuity=${
+                    continuityFor(
+                        activityRecreated = retainAcrossConfiguration,
+                        webViewRetained = webView != null,
+                        captureCompleted = captureCompletedThisProcess,
+                    )
+                }",
+            )
             appendLine("A process death before capture completes can drop progress since the previous save.")
             appendLine("Save payloads are omitted from this report.")
         }
@@ -1053,8 +1286,9 @@ class SessionController(
         url: String,
         finishToken: Int = _loadToken.value,
         seenEpoch: Int = _navigationEpoch.value,
+        navigationId: Long = -1,
     ) {
-        scope.launch { handleDocument(url, finishToken, seenEpoch) }
+        scope.launch { handleDocument(url, finishToken, seenEpoch, navigationId) }
     }
 
     fun onMainFrameFailed(message: String) {
@@ -1163,6 +1397,14 @@ class SessionController(
         activeAdapter = adapterForTest?.invoke(game.adapterId) ?: GameAdapters.create(game.adapterId)
         documentGate.launchUrl = game.launchUrl
         documentGate.storageKey = activeAdapter?.storageKey.orEmpty()
+        documentGate.edit { current ->
+            current.copy(
+                sessionId = instance.sessionIdentity,
+                webViewGeneration = _webViewGeneration.value,
+                navigationEpoch = _navigationEpoch.value,
+                loadToken = _loadToken.value,
+            )
+        }
         Log.d(TAG, "bindProfileAndNavigate($gameId): profile=$profileName url=${game.launchUrl} profileNull=${profile == null}")
         return Pair(profile, game.launchUrl)
     }
@@ -1177,6 +1419,7 @@ class SessionController(
         url: String,
         finishToken: Int,
         seenEpoch: Int = _navigationEpoch.value,
+        navigationId: Long = -1,
     ) {
         if (url.isBlank() || url == "about:blank") return
         if (seenEpoch != _navigationEpoch.value) {
@@ -1184,6 +1427,23 @@ class SessionController(
                 DiagnosticSeverity.INFO,
                 "navigation",
                 "Ignored stale navigation epoch=$seenEpoch current=${_navigationEpoch.value} url=$url",
+            )
+            return
+        }
+        val currentNavigation = documentGate.current().navigationId
+        if (navigationId >= 0 && navigationId != currentNavigation) {
+            recordDiagnostic(
+                DiagnosticSeverity.INFO,
+                "navigation",
+                "Ignored stale navigation id=$navigationId current=$currentNavigation url=$url",
+            )
+            return
+        }
+        if (StorageBootstrap.isBootstrapUrl(url) && openStep == OpenStep.LOAD_GAME) {
+            recordDiagnostic(
+                DiagnosticSeverity.INFO,
+                "navigation",
+                "Ignored bootstrap finish after the game document was requested. url=$url",
             )
             return
         }
@@ -1210,7 +1470,7 @@ class SessionController(
                 return
             }
             if (handlingDocument) {
-                pendingFinish = PendingFinish(url, finishToken, seenEpoch)
+                pendingFinish = PendingFinish(url, finishToken, seenEpoch, navigationId)
                 recordDiagnostic(
                     DiagnosticSeverity.INFO,
                     "navigation",
@@ -1262,7 +1522,7 @@ class SessionController(
                 pendingFinish = null
             }
             if (replay != null) {
-                handleDocument(replay.url, replay.finishToken, replay.seenEpoch)
+                handleDocument(replay.url, replay.finishToken, replay.seenEpoch, replay.navigationId)
             }
         }
     }
@@ -1584,7 +1844,8 @@ class SessionController(
     /**
      * True when this finish should be ignored because the document is still the
      * storage bootstrap page, or the marker check was inconclusive.
-     * Fail closed: timeout/exception means ignore, do not await readiness.
+     * A JavaScript timeout is not treated as the bootstrap page. The navigation
+     * watchdog keeps inspecting. A thrown evaluation still ignores the finish.
      */
     private suspend fun shouldIgnoreAsBootstrap(work: ReadyWork): Boolean {
         bootstrapConfirmTest?.let { return it(work.view) }
@@ -1597,8 +1858,19 @@ class SessionController(
             ) { deferred.complete(it) }
             val raw = withTimeoutOrNull(2_000L) { deferred.await() }
             if (raw == null) {
-                Log.w(TAG, "bootstrap marker timed out; ignoring finish")
-                return true
+                recordDiagnostic(
+                    DiagnosticSeverity.WARNING,
+                    "navigation",
+                    "Bootstrap marker timed out. Inspection continues.",
+                )
+                loadTimeline.append(
+                    loadToken = work.loadToken,
+                    phase = documentGate.phase.name,
+                    state = _state.value.toString(),
+                    category = "navigation",
+                    message = "bootstrap-marker-timeout",
+                )
+                return false
             }
             val marker = raw.trim().trim('"')
             marker == "peek" || marker == "write" || marker == "rollback" || marker == "error"
@@ -1619,6 +1891,8 @@ class SessionController(
         val report = diagnosticReport() + "\nblankReason=$reason\nprobe=$probe\n"
         loadTimeline.freeze(report)
         _blankScreenReport.value = report
+        diagnosticHistory.store(report)
+        _archivedReport.value = report
         recordDiagnostic(DiagnosticSeverity.WARNING, "blank-screen", "Frozen diagnostic before recovery: $reason")
     }
 
@@ -2247,15 +2521,31 @@ class SessionController(
         view: WebView,
         adapter: GameAdapter,
         gameId: String,
+        reason: String,
     ): String? {
         val result = QualificationResult(gameId = gameId, displayName = gameId, stages = emptyList())
+        adapter.beginCapture(capturePurpose(reason))
         if (!adapter.usesSaveEnvelope) return adapter.capture(view, result)
-        val bundle = adapter.captureBundle(view, result) ?: return null
+        val bundle = adapter.captureBundle(view, result)
+        adapter.captureReport()?.let { line ->
+            recordDiagnostic(DiagnosticSeverity.INFO, "capture", line)
+        }
+        if (bundle == null) return null
         val encoded = SaveEnvelope.encode(bundle.slots)
         return when (SaveEnvelope.decode(encoded, adapter.envelopePolicy())) {
             is EnvelopeDecode.Ok -> encoded
             is EnvelopeDecode.Rejected -> null
         }
+    }
+
+    private fun capturePurpose(reason: String): CapturePurpose = when (reason) {
+        SnapshotReasons.CHECKPOINT -> CapturePurpose.MANUAL
+        "background" -> CapturePurpose.BACKGROUND
+        "close" -> CapturePurpose.EXIT
+        "switch" -> CapturePurpose.SWITCH
+        "offline-resume" -> CapturePurpose.OFFLINE
+        SnapshotReasons.PRE_RESTORE -> CapturePurpose.RESTORE
+        else -> CapturePurpose.PERIODIC
     }
 
     private suspend fun beginRollbackLocked() {
@@ -2871,6 +3161,8 @@ class SessionController(
                 "This game has no save, and Hub has a copy. The game was not opened."
             SaveComparison.INCONCLUSIVE ->
                 "Hub cannot tell which copy is ahead, so the game was not opened."
+            SaveComparison.MATCH, SaveComparison.LIVE_AHEAD, SaveComparison.NO_SNAPSHOT ->
+                "The game is opening."
             else -> "The game was not opened."
         }
     }
@@ -3009,7 +3301,7 @@ class SessionController(
                 // Null is a capture result. Falling through would read the WebView again.
                 val client = captureClient
                 if (client != null) client.invoke(view, adapter)
-                else captureThroughAdapter(view!!, adapter, gameId)
+                else captureThroughAdapter(view!!, adapter, gameId, reason)
             } catch (e: Exception) {
                 Log.e(TAG, "capture threw ($reason)", e)
                 null
@@ -3022,6 +3314,7 @@ class SessionController(
             if (payload == null || !valid) {
                 val decline = adapter.captureDecline()
                 val error = decline ?: "invalid. Capture failed validation ($reason). Last good snapshot was kept."
+                freezeCaptureReport(reason)
                 writeCaptureResult(
                     gameId,
                     successPayload = null,
@@ -3037,6 +3330,32 @@ class SessionController(
                     CaptureAttempt.Rejected(error)
                 } else {
                     CaptureAttempt.Failed(error)
+                }
+            }
+            val persistedOnly = adapter.captureFreshness() == CaptureFreshness.PERSISTED
+            if (persistedOnly) {
+                val pointer = instanceDao.get(gameId)?.snapshotPayload
+                val verdict = if (pointer.isNullOrBlank()) {
+                    ProgressionClass.ADVANCED
+                } else {
+                    classifyQuiet(adapter, payload, pointer)
+                }
+                recordDiagnostic(
+                    DiagnosticSeverity.INFO,
+                    "capture",
+                    "persisted-only verdict=$verdict bytes=${payload.length} sha256=${PayloadDigest.sha256(payload)}",
+                )
+                val keep = verdict == ProgressionClass.ADVANCED ||
+                    verdict == ProgressionClass.EQUAL ||
+                    verdict == ProgressionClass.RESET_APPROVED
+                if (!keep) {
+                    if (_sessionError.value?.startsWith("Capture deferred") == true) {
+                        _sessionError.value = null
+                    }
+                    if (_state.value is SessionState.Capturing) {
+                        transitionTo(SessionState.Playing, gameId)
+                    }
+                    return CaptureAttempt.Deferred("The persisted save was not written over Hub's copy.")
                 }
             }
             val sessionId = instanceDao.get(gameId)?.sessionIdentity
@@ -3102,22 +3421,40 @@ class SessionController(
                 transitionTo(SessionState.Playing, gameId)
             }
             Log.d(TAG, "capture succeeded ($reason) bytes=${payload.length}")
+            captureCompletedThisProcess = true
             val conclusive = commit.classification == ProgressionClass.EQUAL ||
                 commit.classification == ProgressionClass.ADVANCED ||
                 commit.classification == ProgressionClass.RESET_APPROVED
-            return CaptureAttempt.Saved(conclusive, payload)
+            val notice = if (adapter.captureFreshness() == CaptureFreshness.PERSISTED) {
+                "Saved the last persisted copy, not the current game."
+            } else {
+                null
+            }
+            return CaptureAttempt.Saved(conclusive, payload, notice)
         } finally {
             captureRunning = false
         }
     }
 
     private sealed interface CaptureAttempt {
-        data class Saved(val conclusive: Boolean, val payload: String? = null) : CaptureAttempt
+        data class Saved(
+            val conclusive: Boolean,
+            val payload: String? = null,
+            val notice: String? = null,
+        ) : CaptureAttempt
         data object Busy : CaptureAttempt
         data class Deferred(val detail: String) : CaptureAttempt
         data class Quarantined(val detail: String) : CaptureAttempt
         data class Rejected(val detail: String) : CaptureAttempt
         data class Failed(val detail: String) : CaptureAttempt
+    }
+
+    private fun freezeCaptureReport(reason: String) {
+        val report = diagnosticReport() + "\ncaptureFailure=$reason\n"
+        diagnosticHistory.store(report)
+        _archivedReport.value = report
+        loadTimeline.freeze(report)
+        recordDiagnostic(DiagnosticSeverity.WARNING, "capture", "Frozen capture diagnostic: $reason")
     }
 
     private fun startCaptureCadence() {
@@ -3140,6 +3477,8 @@ class SessionController(
         captureJob = null
         readinessWatch?.cancel()
         readinessWatch = null
+        navigationWatch?.cancel()
+        navigationWatch = null
     }
 
     private suspend fun transitionTo(target: SessionState, gameId: String?) {
@@ -3806,7 +4145,7 @@ class SessionController(
             val payload = if (client != null) {
                 client.invoke(view, adapter)
             } else if (view != null) {
-                captureThroughAdapter(view, adapter, gameId)
+                captureThroughAdapter(view, adapter, gameId, "request")
             } else {
                 null
             }
@@ -4261,5 +4600,6 @@ class SessionController(
         val url: String,
         val finishToken: Int,
         val seenEpoch: Int,
+        val navigationId: Long = -1,
     )
 }

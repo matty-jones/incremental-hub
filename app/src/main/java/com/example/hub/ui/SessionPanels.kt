@@ -183,6 +183,7 @@ private fun ZoomRow(
 fun DiagnosticsPanel(
     report: String,
     events: List<DiagnosticEvent>,
+    archived: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -198,14 +199,21 @@ fun DiagnosticsPanel(
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             HubOutlinedButton(
-                onClick = { shareReport(context, report) },
+                onClick = { shareReport(context, reportWithArchive(report, archived)) },
                 modifier = Modifier.testTag("diagnostics-export"),
             ) {
                 Text("Export")
             }
-            HubTextButton(onClick = { copyReport(context, report) }) {
+            HubTextButton(onClick = { copyReport(context, reportWithArchive(report, archived)) }) {
                 Text("Copy")
             }
+        }
+        if (!archived.isNullOrBlank()) {
+            Text(
+                text = "A previous report was kept across restart.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         Column(
             modifier = Modifier
@@ -262,6 +270,11 @@ internal fun shareSnapshotPayload(context: Context, payload: String) {
     context.startActivity(
         Intent.createChooser(send, "Export snapshot").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
     )
+}
+
+internal fun reportWithArchive(report: String, archived: String?): String {
+    if (archived.isNullOrBlank() || archived == report) return report
+    return report + "\nprevious:\n" + archived
 }
 
 internal fun shareReport(context: Context, report: String) {

@@ -1,6 +1,8 @@
 package com.example.hub.ui
 
+import com.example.hub.session.DocumentKind
 import com.example.hub.session.DocumentPhase
+import com.example.hub.session.NavigationSpec
 import com.example.hub.session.SessionState
 import com.example.hub.session.StorageBootstrap
 import org.junit.Assert.assertEquals
@@ -43,11 +45,28 @@ class WebViewHostTest {
     }
 
     @Test
-    fun bootstrapServesOnlyTheMainFrameBeforeTheGame() {
+    fun bootstrapServesOnlyTheSyntheticMainFrame() {
         val launch = "https://mrredshark77.github.io/shark-incremental/"
-        assertTrue(StorageBootstrap.shouldServe(DocumentPhase.PEEK, launch, launch, mainFrame = true))
-        assertFalse(StorageBootstrap.shouldServe(DocumentPhase.PEEK, launch, launch, mainFrame = false))
-        assertFalse(StorageBootstrap.shouldServe(DocumentPhase.GAME, launch, launch, mainFrame = true))
+        val synthetic = StorageBootstrap.bootstrapUrl(launch, DocumentKind.BOOTSTRAP_PEEK, 4)!!
+        val spec = NavigationSpec(
+            navigationId = 4,
+            document = DocumentKind.BOOTSTRAP_PEEK,
+            gameUrl = launch,
+            syntheticUrl = synthetic,
+            storageKey = "shark_inc_save",
+        )
+        assertTrue(synthetic.contains("/__ih/bootstrap/peek/4"))
+        assertFalse(synthetic == launch)
+        assertTrue(StorageBootstrap.shouldServe(spec, synthetic, mainFrame = true))
+        assertFalse(StorageBootstrap.shouldServe(spec, launch, mainFrame = true))
+        assertFalse(StorageBootstrap.shouldServe(spec, synthetic, mainFrame = false))
+        assertFalse(
+            StorageBootstrap.shouldServe(
+                spec.copy(document = DocumentKind.GAME, syntheticUrl = null),
+                synthetic,
+                mainFrame = true,
+            ),
+        )
         val page = StorageBootstrap.document(DocumentPhase.PEEK, "shark_inc_save", null)
         assertTrue(page.contains("__hubStorageBootstrap"))
         assertFalse(page.contains("shark-incremental/js"))

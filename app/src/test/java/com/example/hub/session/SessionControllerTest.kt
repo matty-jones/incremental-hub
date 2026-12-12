@@ -4239,7 +4239,63 @@ class SessionControllerTest {
         assertEquals(0, captures)
         assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
         assertNull(session.sessionError.value)
+        assertTrue(session.diagnostic.value!!.note.contains("opening"))
         session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealPlayableProbeOpensWithoutASecondFinish() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        session.open("ethereal-farm")
+        session.registerWebView(WebView(ApplicationProvider.getApplicationContext()))
+        session.onMainFrameFinished("https://lodev.org/etherealfarm/")
+        assertEquals(SessionState.Opening, session.state.value)
+        session.applyNavigationObservationForTest(NavigationObservation.PLAYABLE, 0L)
+        assertEquals(SessionState.Playing, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealStaleNavigationDoesNotReplaceTheCurrentLoad() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        assertEquals(SessionState.Opening, session.state.value)
+        session.onMainFrameFinished("https://lodev.org/etherealfarm/", navigationId = 9_999L)
+        assertEquals(SessionState.Opening, session.state.value)
+        assertTrue(session.diagnosticReport().contains("stale navigation"))
+        finishEthereal(session, times = 1)
+        assertEquals(SessionState.Playing, session.state.value)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealMissingDocumentRetriesOnceThenKeepsTheReport() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        session.applyNavigationObservationForTest(NavigationObservation.NAVIGATION_PENDING, 9_000L)
+        assertEquals(SessionState.Opening, session.state.value)
+        assertTrue(session.navigationStatus.value.contains("Trying once more"))
+        session.applyNavigationObservationForTest(NavigationObservation.NATIVE_OFFLINE_COMPUTING, 60_000L)
+        assertEquals(SessionState.Opening, session.state.value)
+        assertTrue(session.navigationStatus.value.contains("computing"))
+        session.applyNavigationObservationForTest(NavigationObservation.NAVIGATION_PENDING, 9_000L)
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        assertTrue(session.diagnostic.value!!.note.contains("did not finish loading"))
+        assertNotNull(session.archivedReport.value)
+        val again = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        assertNotNull(again.archivedReport.value)
+        assertTrue(again.archivedReport.value!!.contains("did not finish loading"))
+        session.forceCloseForTest()
+        again.forceCloseForTest()
     }
 
     @Test
@@ -4534,8 +4590,10 @@ class SessionControllerTest {
         body: Char = 'A',
     ): String {
         val code = EtherealFarmProgress.ticksCode(ticks.toBigInteger())
+        val primary = etherealHeader(code, body)
         val progress = JSONObject()
-            .put("v", 1)
+            .put("v", 2)
+            .put("sha256", com.example.hub.games.PayloadDigest.sha256(primary))
             .put("start", start)
             .put("ticks", ticks)
             .put("runtime", runtime)
@@ -4545,7 +4603,7 @@ class SessionControllerTest {
             .put("resets", resets)
             .put("paused", false)
             .toString()
-        return etherealEnvelope(etherealHeader(code, body), progress)
+        return etherealEnvelope(primary, progress)
     }
 
     private fun etherealHeaderEnvelope(ticksCode: Int, body: Char): String =

@@ -39,7 +39,7 @@ const val MANUAL_SAVE_SUCCESS = "Game saved"
 fun manualSaveMessage(outcome: ManualSaveOutcome, detail: String? = null): String {
     val text = detail?.trim().orEmpty()
     return when (outcome) {
-        ManualSaveOutcome.SAVED -> MANUAL_SAVE_SUCCESS
+        ManualSaveOutcome.SAVED -> text.ifEmpty { MANUAL_SAVE_SUCCESS }
         ManualSaveOutcome.QUARANTINED ->
             if (text.isEmpty()) {
                 "Save quarantined. The previous verified save was kept."

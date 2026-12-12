@@ -46,11 +46,11 @@ Do not add a general multi-key framework beyond this envelope. Trimps and Synerg
 - A fresh default save is `FRESH`, not `PROGRESSED`. Recovery must not prefer a fresh save over an older progressed one.
 - Two progressed saves that disagree on an unordered field are `INCONCLUSIVE`.
 
-## `ethereal-farm-adapter` 1.0.0
+## `ethereal-farm-adapter` 1.1.0
 
-Implemented. Catalogue `assets/games/ethereal-farm.json`, profile `hub-game-ethereal-farm`, launch `https://lodev.org/etherealfarm/`. Origin `https://lodev.org`. Live reference is v0.18.5, numeric version `525445`, commit `05a2d00e`. The page is not vendored.
+Implemented. Catalogue `assets/games/ethereal-farm.json`, profile `hub-game-ethereal-farm`, launch `https://lodev.org/etherealfarm/`. Origin `https://lodev.org`. Live reference is v0.18.5, numeric version `525445`, commit `05a2d00e`, bundle `minified.js?v=20261108`. SHA-256 of that file is `31d92bf630dde8dfe79dac762b58ee24564a1ad930b6ba86ee44312bfbf1be5f`. The page is not vendored.
 
-`saveNow` and `state` are not globals in `minified.js?v=20261108`. Capture clicks `#settings_button` and then `#settings_save`. It does not click the export control. A visible `Computing` label defers capture. Two unequal valid primaries stay `INCONCLUSIVE`. `offlineSupport` is elapsed time: `update()` applies `state.prevtime`. Hub does not call a second offline function. Reason 9 is still named in `utils_save.js` and is not returned by `decState` in this commit, so there is no beta fixture to reject.
+`saveNow` and `state` are not globals. Capture resolves the save function by its source markers and calls it. It does not click `#settings_button`, `#settings_save`, or the export control. A visible `Computing` label defers capture and is not reloaded. `offlineSupport` is elapsed time: `update()` applies `state.prevtime`. Hub does not call a second offline function. Reason 9 is still named in `utils_save.js` and is not returned by `decState` in this commit, so there is no beta fixture to reject.
 
 ### Storage
 
@@ -75,7 +75,13 @@ Title `Ethereal Farm v0.18.5`, prefix `ef_state`, a visible `#settings_button`, 
 
 ### Capture
 
-The live bundle does not expose `saveNow`. Capture opens `#settings_button` when `#settings_save` is not already in the document, then clicks `#settings_save`. That is the game's manual save. The button calls the save and the storage write lands after the click returns, through `localStorage[key] = value` rather than `setItem`. Capture polls for a changed `ef_state` for up to 5 seconds. It does not increment `g_numautosaves` and it does not click `#settings_export`. If the visible status is `Computing`, or the save control is missing, capture returns no payload and sets `captureDecline()` so the previous snapshot stays. A fresh field fast-forwarded a two-hour gap without showing `Computing`; the page showed `Large time delta` and the primary bytes did not change.
+The live bundle does not expose `saveNow` or `autoSaveOk` under those names. Discovery accepts a function only when its source is the only match. The save marker is a body shorter than 400 characters that contains `86400`, `a&&a(b)`, and `%2`. The automatic predicate is a zero-argument body of at most 180 characters with exactly six `>0` comparisons, `||`, and `?!0:!1` or `?true:false`. Zero matches and several matches are not called.
+
+A manual capture calls that save function and does not consult the predicate. That matches `settings_save`. An automatic capture calls the save function only when the one predicate returns true. A genuine false stays protection, including recovery mode. A missing, ambiguous, or throwing predicate has its own reason and is not described as the game protecting the save.
+
+The save callback may complete later. Capture records the attempt and polls it for up to 15 seconds. Success requires the callback string to be an acceptable `EF` payload and to equal the primary `localStorage` value. A mismatch, a timeout, or no uniquely resolved save function reads the existing primary and is labeled persisted-only. That copy is not a save of current memory. Hub stores it only when it is ahead of, equal to, or an approved reset of the checkpoint, or when Hub has no checkpoint. It does not replace a newer protected checkpoint. Automatic capture stays silent and does not open a menu.
+
+Capture still refuses while `Computing` is visible, while a dialog `onclose` assigns both `.done=` and `.Kp=`, and while the v0.18.5 counters cannot be read. It does not increment the autosave counter. A fresh field fast-forwarded a two-hour gap without showing `Computing`; the page showed `Large time delta` and the primary bytes did not change.
 
 `validate` checks the envelope, the `EF` header, the base64 alphabet, length 22 through 10,000,000, and a version from 4104 through 525445. It does not reimplement LZ77 or the checksum. A header newer than 525445 or at or below 4103 is rejected.
 
@@ -85,14 +91,9 @@ Bootstrap writes the envelope, then loads the real URL. Do not call `load()` on 
 
 ### Comparison
 
-Do not order two valid primary saves by length. Markers, in order, all required to move the same way:
+Do not order two valid primary saves by length, and do not decode the LZ77 body. The header ticks code is only a log bucket of `g_numticks`. Exact order uses `g_starttime` as identity and `g_numticks` plus `g_runtime` from the `ef_hub_progress` sidecar. Tree level and plants are recorded and are not an order.
 
-- numeric version (must be equal to compare; a different version is `INCONCLUSIVE`)
-- `g_numresets` if the header exposes it without a full decode
-
-**Unverified:** which header characters expose ticks versus resets. `game.js` line 82 uses character index 6 as a ticks code. A full field ranking needs `decState` on the page, returning a small JSON view. The adapter should ask the page for that view rather than parse LZ77 in Kotlin. Experiment: from a disposable save, evaluate a read-only summary of `g_numticks`, `g_numresets`, `g_numplanted`, and version, and confirm a second save with more plants and fewer resets stays `INCONCLUSIVE`.
-
-Until that view exists, `compare` returns `MATCH` only for equal primary strings, `LIVE_MISSING` / `NO_SNAPSHOT` as today, and `INCONCLUSIVE` for any other pair of valid saves. That refuses to resume or to pick a "later" backup. It is the safe behaviour.
+Sidecar version 2 stores the SHA-256 of the primary bytes that the native save persisted, plus the counters read from the state that was serialised. Those counters count only when the fingerprint equals the primary in the same envelope. A version 1 sidecar, a missing sidecar, or a different fingerprint is ignored. It is not corruption and the key is not deleted. A same-bucket pair then stays unordered, and Hub opens the game without moving the pointer. A different `g_starttime` is not the same save. Sync still archives an unordered capture and does not propose it as the workstation pointer.
 
 ### Recovery
 

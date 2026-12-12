@@ -21,6 +21,21 @@ import kotlinx.coroutines.CompletableDeferred
  * adapter.verifyLoaded(webView, restored, deferred)  // verify import succeeded
  * ```
  */
+enum class CapturePurpose {
+    MANUAL,
+    PERIODIC,
+    BACKGROUND,
+    EXIT,
+    SWITCH,
+    RESTORE,
+    OFFLINE,
+}
+
+enum class CaptureFreshness {
+    CURRENT,
+    PERSISTED,
+}
+
 interface GameAdapter {
 
     /** Unique identifier matching the adapterId in the game definition JSON. */
@@ -200,6 +215,15 @@ interface GameAdapter {
      * A deferred offline warp uses this so the session can say the snapshot was kept.
      */
     fun captureDecline(): String? = null
+
+    /** The session sets this before [captureBundle]. Adapters that ignore it stay on today's path. */
+    fun beginCapture(purpose: CapturePurpose) {}
+
+    /** [PERSISTED] means the bytes were already in storage and are not a fresh save of memory. */
+    fun captureFreshness(): CaptureFreshness = CaptureFreshness.CURRENT
+
+    /** One diagnostic line for the latest capture. Null when there is nothing to add. */
+    fun captureReport(): String? = null
 
     /** Verified offline behaviour. Adapters without a proven path stay unsupported. */
     fun offlineSupport(): OfflineSupport = OfflineSupport.unsupported()

@@ -103,7 +103,9 @@ fun RecoveryOverlay(
         modifier = modifier,
     ) {
         Text(
-            text = "This game was not opened",
+            text = diagnostic?.note?.takeIf { it.isNotBlank() }
+                ?: detail?.takeIf { it.isNotBlank() }
+                ?: "This game was not opened",
             style = MaterialTheme.typography.headlineSmall,
             color = if (diagnostic == null) {
                 MaterialTheme.colorScheme.error

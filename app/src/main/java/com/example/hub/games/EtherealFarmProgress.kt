@@ -55,7 +55,7 @@ internal object EtherealFarmProgress {
         if (SaveEnvelope.looksLikeEnvelope(payload) && !backupsAcceptable(payload)) return invalid()
         val source = primaryOf(payload) ?: undoOf(payload) ?: return invalid()
         val header = EtherealFarmSave.header(source) ?: return invalid()
-        val progress = progressOf(payload)
+        val progress = progressOf(payload, source)
         val exactTicks = progress?.let { parseTicks(it.optString("ticks", "")) }
             ?.takeIf { ticksCode(it) == header.ticksCode }
         val sidecar = if (exactTicks != null) progress else null
@@ -141,21 +141,28 @@ internal object EtherealFarmProgress {
     }
 
     /**
-     * Null means the save function may run. Any other value is a reason to
-     * keep the previous checkpoint and leave the page untouched.
+     * Null means a fresh save may be stored. Manual capture does not consult
+     * the automatic-save predicate. A missing or ambiguous predicate is not
+     * the same as the game refusing to save.
      */
     fun captureBlock(
         computing: Boolean,
         dialogListKnown: Boolean,
         dialogUnsafe: Boolean,
         saveFunctions: Int,
-        autoSaveOk: Boolean?,
+        manual: Boolean,
+        predicateCount: Int,
+        predicateValue: Boolean?,
+        predicateThrew: Boolean,
         measured: Boolean,
     ): String? = when {
         computing -> "computing"
         !dialogListKnown || dialogUnsafe -> "dialog"
         saveFunctions != 1 -> "nosave"
-        autoSaveOk != true -> "protected"
+        !manual && predicateThrew -> "predicate-error"
+        !manual && predicateCount == 0 -> "predicate-missing"
+        !manual && predicateCount != 1 -> "predicate-ambiguous"
+        !manual && predicateValue != true -> "protected"
         !measured -> "unmeasured"
         else -> null
     }
@@ -256,11 +263,20 @@ internal object EtherealFarmProgress {
         return null
     }
 
-    private fun progressOf(payload: String?): JSONObject? {
+    /**
+     * Exact counters are used only when version 2 names the SHA-256 of [primary].
+     * A version 1 sidecar, a missing sidecar, or a different fingerprint is ignored.
+     * That is not corruption and the key is left in place.
+     */
+    private fun progressOf(payload: String?, primary: String?): JSONObject? {
+        if (primary.isNullOrBlank()) return null
         val raw = entry(payload, KEY) ?: return null
         return try {
             val json = JSONObject(raw)
-            if (json.optInt("v") == 1) json else null
+            if (json.optInt("v") != 2) return null
+            val fingerprint = json.optString("sha256")
+            if (fingerprint.isBlank() || fingerprint != PayloadDigest.sha256(primary)) return null
+            json
         } catch (_: Exception) {
             null
         }

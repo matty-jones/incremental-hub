@@ -69,6 +69,8 @@ fun PlaySurface(
     val snapshotShare by controller.snapshotShare.collectAsState()
     val consoleLines by controller.consoleLines.collectAsState()
     val events by controller.diagnosticEvents.collectAsState()
+    val navigationStatus by controller.navigationStatus.collectAsState()
+    val archivedReport by controller.archivedReport.collectAsState()
     val context = LocalContext.current
     LaunchedEffect(snapshotShare?.nonce) {
         val payload = snapshotShare?.payload ?: return@LaunchedEffect
@@ -170,9 +172,10 @@ fun PlaySurface(
                             documentGate = controller.documentGate,
                             onTakeRetained = controller::takeRetainedWebView,
                             onWebViewCreated = controller::registerWebView,
-                            onPageFinished = { url, token, epoch ->
-                                controller.onMainFrameFinished(url, token, epoch)
+                            onPageFinished = { url, token, epoch, navigationId ->
+                                controller.onMainFrameFinished(url, token, epoch, navigationId)
                             },
+                            onNavigationTrace = controller::onNavigationTrace,
                             onMainFrameError = controller::onMainFrameFailed,
                             onResourceDiagnostic = { severity, message ->
                                 controller.recordDiagnostic(severity, "network", message)
@@ -186,12 +189,16 @@ fun PlaySurface(
                         )
                     }
 
-                    // Keep the opening chrome until the game document is requested, not
-                    // only while loadToken is still 0 (token is never reset across opens).
-                    if (state is SessionState.Opening &&
-                        controller.documentGate.phase != com.example.hub.session.DocumentPhase.GAME
-                    ) {
-                        OpeningStatus(gameId = gameId, launchUrl = launchUrl)
+                    if (state is SessionState.Opening) {
+                        OpeningStatus(
+                            gameId = gameId,
+                            launchUrl = launchUrl,
+                            status = navigationStatus,
+                            onDiagnostics = {
+                                menuPanel = MenuPanel.Diagnostics
+                                menuOpen = true
+                            },
+                        )
                     }
 
                     if (menuOpen && state !is SessionState.Closed && state !is SessionState.Closing) {
@@ -276,6 +283,7 @@ fun PlaySurface(
                                 DiagnosticsPanel(
                                     report = controller.diagnosticReport(),
                                     events = events,
+                                    archived = archivedReport,
                                 )
                             },
                             modifier = Modifier.fillMaxSize(),
@@ -346,7 +354,12 @@ fun PlaySurface(
 }
 
 @Composable
-private fun OpeningStatus(gameId: String, launchUrl: String?) {
+private fun OpeningStatus(
+    gameId: String,
+    launchUrl: String?,
+    status: String,
+    onDiagnostics: () -> Unit,
+) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -366,11 +379,20 @@ private fun OpeningStatus(gameId: String, launchUrl: String?) {
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
+                    text = status,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                Text(
                     text = launchUrl ?: "resolving launch URL",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                androidx.compose.material3.TextButton(onClick = onDiagnostics) {
+                    Text("Diagnostics")
+                }
             }
         }
     }

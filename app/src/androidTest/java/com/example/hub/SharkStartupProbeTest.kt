@@ -30,9 +30,9 @@ class SharkStartupProbeTest {
     fun peekThenGameReportsVisibleSurface() {
         val launch = "https://mrredshark77.github.io/shark-incremental/"
         val gate = DocumentGate().apply {
-            phase = DocumentPhase.PEEK
-            storageKey = "shark_inc_save"
             launchUrl = launch
+            storageKey = "shark_inc_save"
+            phase = DocumentPhase.PEEK
         }
         val finishes = AtomicInteger(0)
         val lastUrl = AtomicReference("")
@@ -48,20 +48,11 @@ class SharkStartupProbeTest {
                         view: WebView,
                         request: WebResourceRequest,
                     ): WebResourceResponse? {
-                        if (!StorageBootstrap.shouldServe(
-                                gate.phase,
-                                request.url.toString(),
-                                gate.launchUrl,
-                                request.isForMainFrame,
-                            )
-                        ) {
+                        val spec = gate.current()
+                        if (!StorageBootstrap.shouldServe(spec, request.url.toString(), request.isForMainFrame)) {
                             return null
                         }
-                        val html = StorageBootstrap.document(
-                            gate.phase,
-                            gate.storageKey,
-                            gate.payload,
-                        )
+                        val html = StorageBootstrap.document(spec.phase, spec.storageKey, spec.payload)
                         return WebResourceResponse(
                             "text/html",
                             "utf-8",
@@ -83,7 +74,7 @@ class SharkStartupProbeTest {
                     ViewGroup.LayoutParams(400, 800),
                 )
                 webRef.set(web)
-                web.loadUrl(launch)
+                web.loadUrl(gate.current().targetUrl)
             }
             assertTrue("peek finish", peekDone.await(30, TimeUnit.SECONDS))
             val peekProbe = eval(webRef.get(), PROBE)
