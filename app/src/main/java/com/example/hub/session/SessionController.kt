@@ -224,6 +224,12 @@ class SessionController(
     private var navigationWatch: Job? = null
     private var navigationRetries = 0
     private var navigationWatchStarted = 0L
+    private var committedNavigationId = -1L
+    private var finalisedNavigationId = -1L
+    private var milestoneKey = ""
+    private var milestoneAt = 0L
+    private var lastProbeSummary = ""
+    private val documentTokens = ArrayDeque<Pair<Long, String>>()
     private var webViewInstanceId = 0
     private var captureCompletedThisProcess = false
 
@@ -463,6 +469,12 @@ class SessionController(
             navigationRetries = 0
             navigationWatch?.cancel()
             navigationWatch = null
+            committedNavigationId = -1L
+            finalisedNavigationId = -1L
+            milestoneKey = ""
+            milestoneAt = 0L
+            lastProbeSummary = ""
+            documentTokens.clear()
             _navigationStatus.value = "Opening"
             documentGate.phase = DocumentPhase.PEEK
             documentGate.payload = null
@@ -1015,10 +1027,31 @@ class SessionController(
             category = "navigation",
             message = message,
         )
+        traceField(message, "nav")?.toLongOrNull()?.let { id ->
+            if (message.startsWith("committed ")) committedNavigationId = id
+        }
         if (message.startsWith("loadUrl returned") || message.startsWith("loadUrl threw")) {
+            val id = traceField(message, "nav")?.toLongOrNull()
+            val token = traceField(message, "docToken").orEmpty()
+            if (id != null && token.isNotEmpty()) {
+                documentTokens.addLast(id to token)
+                while (documentTokens.size > 4) documentTokens.removeFirst()
+            }
             armNavigationWatch()
         }
     }
+
+    private fun traceField(message: String, key: String): String? {
+        val needle = " $key="
+        val start = message.indexOf(needle)
+        if (start < 0) return null
+        val from = start + needle.length
+        val end = message.indexOf(' ', from).let { if (it < 0) message.length else it }
+        return message.substring(from, end)
+    }
+
+    private fun tokenFor(navigationId: Long): String =
+        documentTokens.lastOrNull { it.first == navigationId }?.second.orEmpty()
 
     private fun hooksReplaceNavigationWatch(): Boolean =
         peekClient != null || readinessCheck != null || bootstrapConfirmTest != null
@@ -1028,6 +1061,8 @@ class SessionController(
         if (_state.value !is SessionState.Opening) return
         navigationWatch?.cancel()
         navigationWatchStarted = System.currentTimeMillis()
+        milestoneKey = ""
+        milestoneAt = navigationWatchStarted
         val watchedId = documentGate.current().navigationId
         navigationWatch = scope.launch {
             while (isActive) {
@@ -1035,16 +1070,24 @@ class SessionController(
                 if (documentGate.current().navigationId != watchedId) return@launch
                 kotlinx.coroutines.delay(NavigationWatch.PROBE_INTERVAL_MS)
                 if (_state.value !is SessionState.Opening) return@launch
-                val observation = probeNavigation()
-                applyNavigationObservation(observation, System.currentTimeMillis() - navigationWatchStarted)
+                val sample = probeNavigation()
+                applyNavigationObservation(
+                    sample.observation,
+                    System.currentTimeMillis() - navigationWatchStarted,
+                    milestone = sample.milestone,
+                    scriptFailed = sample.scriptFailed,
+                    foreignDocument = sample.foreignDocument,
+                )
             }
         }
     }
 
-    private suspend fun probeNavigation(): NavigationObservation {
-        val view = webView ?: return NavigationObservation.NAVIGATION_PENDING
+    private suspend fun probeNavigation(): ProbeSample {
+        val view = webView ?: return ProbeSample(NavigationObservation.NAVIGATION_PENDING, "", "", false, false)
         val spec = documentGate.current()
+        val committed = committedNavigationId == spec.navigationId
         val deferred = kotlinx.coroutines.CompletableDeferred<String?>()
+        val startedAt = System.currentTimeMillis()
         val started = try {
             view.evaluateJavascript(NavigationWatch.PROBE) { deferred.complete(it) }
             true
@@ -1056,19 +1099,40 @@ class SessionController(
             )
             false
         }
-        if (!started) return NavigationObservation.JAVASCRIPT_UNAVAILABLE
+        if (!started) {
+            return ProbeSample(NavigationObservation.JAVASCRIPT_UNAVAILABLE, "probe callback=unavailable", "", false, false)
+        }
         val raw = kotlinx.coroutines.withTimeoutOrNull(2_000L) { deferred.await() }
-        val timedOut = raw == null
+        val evalMs = System.currentTimeMillis() - startedAt
+        val timedOut = raw == null && !deferred.isCompleted
+        val jsNull = deferred.isCompleted && (raw == null || raw == "null")
+        val callback = when {
+            timedOut -> "timeout"
+            jsNull -> "null"
+            else -> "value"
+        }
         val text = unwrapJsResult(raw)
-        var observation = NavigationWatch.classify(text, spec.gameUrl, timedOut)
-        if (observation == NavigationObservation.GAME_LOADED_NOT_READY) {
+        val summary = NavigationWatch.summarise(text, evalMs, callback, committed)
+        lastProbeSummary = summary
+        recordDiagnostic(DiagnosticSeverity.INFO, "navigation", summary)
+        var observation = NavigationWatch.classify(text, spec.gameUrl, timedOut, committed)
+        val expected = tokenFor(spec.navigationId)
+        val seenToken = parseProbe(text)?.optString("token").orEmpty()
+        val seenId = parseProbe(text)?.optLong("navId") ?: 0L
+        val foreign = expected.isNotEmpty() && seenToken.isNotEmpty() &&
+            (seenToken != expected || (seenId != 0L && seenId != spec.navigationId))
+        val checkingReady = !foreign && (
+            observation == NavigationObservation.GAME_LOADED_NOT_READY ||
+                observation == NavigationObservation.DOCUMENT_LOADING
+            )
+        if (checkingReady) {
             val adapter = activeAdapter
             val ready = if (adapter == null) {
                 false
             } else {
                 try {
-                    kotlinx.coroutines.withTimeoutOrNull(1_500L) {
-                        adapter.awaitReady(view, 1_200L)
+                    kotlinx.coroutines.withTimeoutOrNull(800L) {
+                        adapter.awaitReady(view, 600L)
                     } == true
                 } catch (_: Exception) {
                     false
@@ -1076,23 +1140,55 @@ class SessionController(
             }
             if (ready) observation = NavigationObservation.PLAYABLE
         }
-        return observation
+        return ProbeSample(
+            observation = observation,
+            summary = summary,
+            milestone = NavigationWatch.milestone(text),
+            scriptFailed = NavigationWatch.scriptFailed(text),
+            foreignDocument = foreign,
+        )
+    }
+
+    private fun parseProbe(raw: String?): org.json.JSONObject? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            org.json.JSONObject(raw)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     internal suspend fun applyNavigationObservationForTest(
         observation: NavigationObservation,
         elapsedMs: Long,
+        milestoneAgeMs: Long = -1L,
+        scriptFailed: Boolean = false,
     ) {
-        applyNavigationObservation(observation, elapsedMs)
+        applyNavigationObservation(
+            observation,
+            elapsedMs,
+            milestone = observation.name,
+            scriptFailed = scriptFailed,
+            foreignDocument = false,
+            milestoneAgeOverride = milestoneAgeMs,
+        )
     }
 
-    private suspend fun applyNavigationObservation(observation: NavigationObservation, elapsedMs: Long) {
+    private suspend fun applyNavigationObservation(
+        observation: NavigationObservation,
+        elapsedMs: Long,
+        milestone: String = observation.name,
+        scriptFailed: Boolean = false,
+        foreignDocument: Boolean = false,
+        milestoneAgeOverride: Long = -1L,
+    ) {
         _navigationStatus.value = NavigationWatch.statusText(observation)
         val spec = documentGate.current()
         recordDiagnostic(
             DiagnosticSeverity.INFO,
             "navigation",
-            "watch ${observation.name} elapsed=$elapsedMs nav=${spec.navigationId} step=$openStep",
+            "watch ${observation.name} elapsed=$elapsedMs nav=${spec.navigationId} step=$openStep " +
+                "committed=${committedNavigationId == spec.navigationId}",
         )
         loadTimeline.append(
             loadToken = _loadToken.value,
@@ -1101,34 +1197,96 @@ class SessionController(
             category = "navigation",
             message = "watch ${observation.name} elapsed=$elapsedMs",
         )
-        if (_state.value !is SessionState.Opening) return
+        if (_state.value !is SessionState.Opening || foreignDocument) {
+            if (foreignDocument) {
+                recordDiagnostic(
+                    DiagnosticSeverity.INFO,
+                    "navigation",
+                    "Ignored a probe for a different document. nav=${spec.navigationId}",
+                )
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (milestone.isNotEmpty() && milestone != milestoneKey) {
+            milestoneKey = milestone
+            milestoneAt = now
+        }
+        if (milestoneAt == 0L) milestoneAt = now
+        val milestoneAge = if (milestoneAgeOverride >= 0) milestoneAgeOverride else now - milestoneAt
+        val stalled = observation == NavigationObservation.DOCUMENT_LOADING &&
+            milestoneAge >= NavigationWatch.READY_BUDGET_MS
+        val broken = scriptFailed &&
+            observation != NavigationObservation.PLAYABLE &&
+            observation != NavigationObservation.NATIVE_OFFLINE_COMPUTING
         when (observation) {
             NavigationObservation.PLAYABLE -> if (openStep == OpenStep.LOAD_GAME) enterPlayableFromWatch()
             NavigationObservation.NATIVE_OFFLINE_COMPUTING, NavigationObservation.RENDERER_FAILED -> Unit
+            NavigationObservation.DOCUMENT_LOADING -> {
+                if (broken && navigationRetries < 1 && canRetryNavigation()) {
+                    retryNavigation("script-error")
+                } else if (broken) {
+                    failNavigation(observation, scriptFailed = true)
+                } else if (stalled && navigationRetries < 1 && canRetryNavigation()) {
+                    retryNavigation("no-progress")
+                } else if (stalled) {
+                    failNavigation(observation)
+                }
+            }
             else -> {
                 val budget = if (observation == NavigationObservation.GAME_LOADED_NOT_READY) {
                     NavigationWatch.READY_BUDGET_MS
-                } else if (navigationRetries == 0) {
-                    NavigationWatch.PENDING_BUDGET_MS
                 } else {
                     NavigationWatch.PENDING_BUDGET_MS
                 }
+                if (broken && navigationRetries < 1 && canRetryNavigation()) {
+                    retryNavigation("script-error")
+                    return
+                }
+                if (broken) {
+                    failNavigation(observation, scriptFailed = true)
+                    return
+                }
                 if (elapsedMs < budget) return
                 if (NavigationWatch.canReload(observation) && navigationRetries < 1 && canRetryNavigation()) {
-                    navigationRetries += 1
-                    navigationWatchStarted = System.currentTimeMillis()
-                    _navigationStatus.value = "The page did not finish loading. Trying once more."
-                    recordDiagnostic(
-                        DiagnosticSeverity.WARNING,
-                        "navigation",
-                        "navigation retry ${navigationRetries} step=$openStep",
-                    )
-                    retryNavigationLocked()
+                    retryNavigation("uncommitted")
                 } else {
                     failNavigation(observation)
                 }
             }
         }
+    }
+
+    private fun retryNavigation(reason: String) {
+        archiveAttempt(reason)
+        navigationRetries += 1
+        navigationWatchStarted = System.currentTimeMillis()
+        milestoneKey = ""
+        milestoneAt = navigationWatchStarted
+        _navigationStatus.value =
+            "The page did not finish loading. Trying once more. The first attempt is in Diagnostics."
+        recordDiagnostic(
+            DiagnosticSeverity.WARNING,
+            "navigation",
+            "navigation retry ${navigationRetries} step=$openStep reason=$reason",
+        )
+        retryNavigationLocked()
+    }
+
+    private fun archiveAttempt(reason: String) {
+        val token = tokenFor(documentGate.current().navigationId).ifBlank { "none" }
+        val report = diagnosticReport() +
+            "\nretryReason=$reason\nmilestone=$milestoneKey\ndocumentToken=$token\n" +
+            "lastProbe=${lastProbeSummary.ifBlank { "none" }}\n"
+        diagnosticHistory.store(report)
+        _archivedReport.value = report
+        loadTimeline.freeze(report)
+        _blankScreenReport.value = report
+        recordDiagnostic(
+            DiagnosticSeverity.WARNING,
+            "navigation",
+            "Archived the attempt before retry: $reason",
+        )
     }
 
     private fun canRetryNavigation(): Boolean {
@@ -1163,23 +1321,170 @@ class SessionController(
         val view = webView ?: return
         val adapter = activeAdapter ?: return
         val gameId = _activeGameId.value ?: return
-        val work = ReadyWork(gameId, adapter, view, _launchUrl.value.orEmpty(), _loadToken.value)
-        if (rejectUnverifiedNativeLoad(work)) return
-        mutex.withLock {
-            if (_state.value !is SessionState.Opening || openStep != OpenStep.LOAD_GAME) return
-            if (_activeGameId.value != gameId) return
-            transitionTo(SessionState.Playing, gameId)
+        val spec = documentGate.current()
+        val work = ReadyWork(
+            gameId = gameId,
+            adapter = adapter,
+            view = view,
+            url = _launchUrl.value.orEmpty(),
+            loadToken = _loadToken.value,
+            navigationId = spec.navigationId,
+            navigationEpoch = _navigationEpoch.value,
+            documentToken = tokenFor(spec.navigationId),
+        )
+        finalizeGameDocument(work, alreadyReady = true, source = "watch")
+    }
+
+    /**
+     * The only path that enters Playing for a normal game load. Page-finished
+     * and the watchdog both call it. A second caller for the same document returns.
+     */
+    private suspend fun finalizeGameDocument(work: ReadyWork, alreadyReady: Boolean, source: String) {
+        if (openStep != OpenStep.LOAD_GAME) return
+        if (_state.value !is SessionState.Opening) return
+        if (!documentStillCurrent(work)) {
             recordDiagnostic(
                 DiagnosticSeverity.INFO,
                 "navigation",
-                "Playable without a page-finished callback.",
+                "Ignored $source for a different document.",
             )
-            _navigationStatus.value = NavigationWatch.statusText(NavigationObservation.PLAYABLE)
+            return
+        }
+        if (!documentTokenMatches(work)) return
+        val navId = documentGate.current().navigationId
+        if (finalisedNavigationId == navId) return
+        val ready = if (alreadyReady) {
+            true
+        } else {
+            awaitGameReady(work)
+        }
+        if (!documentStillCurrent(work) || !documentTokenMatches(work)) return
+        if (finalisedNavigationId == navId) return
+        val promoting = promotionPayload
+        if (promoting != null) {
+            val claimed = mutex.withLock { claimFinaliser(navId) }
+            if (!claimed) return
+            completePromotionAfterLoad(work, promoting, ready)
+            navigationWatch?.cancel()
+            navigationWatch = null
+            return
+        }
+        val nativeRejected = ready && rejectUnverifiedNativeLoad(work)
+        if (nativeRejected || !documentStillCurrent(work)) return
+        if (!ready) {
+            if (alreadyReady) return
+            val settledProbe = productionDocumentProbe(work)
+            val continueWatch = mutex.withLock {
+                if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) return@withLock false
+                val note = "Adapter was not ready after loading ${work.url}. The page was left in place and was not restored."
+                rememberFailure(work, note)
+                true
+            }
+            if (continueWatch) {
+                recordDiagnostic(
+                    DiagnosticSeverity.WARNING,
+                    "readiness",
+                    "Adapter was not ready after loading ${work.url}. The page was left in place and was not restored. " +
+                        "probe=$settledProbe source=$source",
+                )
+                freezeBlankScreen("initial-readiness-miss", work, settledProbe)
+                watchReadiness(work)
+            }
+            return
+        }
+        val settledProbe = if (alreadyReady) "playable" else productionDocumentProbe(work)
+        val entered = mutex.withLock { enterPlayingLocked(work, source, settledProbe) }
+        if (entered) {
+            navigationWatch?.cancel()
+            navigationWatch = null
         }
     }
 
-    private suspend fun failNavigation(observation: NavigationObservation) {
-        val note = NavigationWatch.failureNote(observation)
+    private fun claimFinaliser(navigationId: Long): Boolean {
+        if (finalisedNavigationId == navigationId) return false
+        if (_state.value !is SessionState.Opening || openStep != OpenStep.LOAD_GAME) return false
+        finalisedNavigationId = navigationId
+        return true
+    }
+
+    private suspend fun enterPlayingLocked(work: ReadyWork, source: String, probe: String): Boolean {
+        val navId = documentGate.current().navigationId
+        if (finalisedNavigationId == navId) return false
+        if (_state.value !is SessionState.Opening || openStep != OpenStep.LOAD_GAME) return false
+        if (_activeGameId.value != work.gameId) return false
+        if (work.navigationId >= 0 && work.navigationId != navId) return false
+        finalisedNavigationId = navId
+        noteReady()
+        transitionTo(SessionState.Playing, work.gameId)
+        _navigationStatus.value = NavigationWatch.statusText(NavigationObservation.PLAYABLE)
+        recordDiagnostic(
+            DiagnosticSeverity.INFO,
+            "navigation",
+            "ready source=$source nav=$navId probe=$probe",
+        )
+        if (navigationRetries > 0) {
+            recordDiagnostic(
+                DiagnosticSeverity.INFO,
+                "navigation",
+                "retry outcome=playing nav=$navId source=$source",
+            )
+        }
+        loadTimeline.append(
+            loadToken = work.loadToken,
+            phase = documentGate.phase.name,
+            state = "Playing",
+            category = "readiness",
+            message = "ready source=$source probe=$probe",
+        )
+        return true
+    }
+
+    private fun noteReady() {
+        val current = _diagnostic.value ?: return
+        if (current.note.contains("opening")) {
+            _diagnostic.value = current.copy(note = "The game is ready.")
+        }
+    }
+
+    private fun documentStillCurrent(work: ReadyWork): Boolean {
+        if (_state.value !is SessionState.Opening) return false
+        if (openStep != OpenStep.LOAD_GAME) return false
+        if (_activeGameId.value != work.gameId) return false
+        if (work.view !== webView) return false
+        if (work.navigationEpoch >= 0 && work.navigationEpoch != _navigationEpoch.value) return false
+        val spec = documentGate.current()
+        if (work.navigationId >= 0 && work.navigationId != spec.navigationId) return false
+        return true
+    }
+
+    private suspend fun documentTokenMatches(work: ReadyWork): Boolean {
+        if (peekClient != null || readinessCheck != null || bootstrapConfirmTest != null) return true
+        if (work.documentToken.isEmpty()) return true
+        val identity = readDocumentIdentity(work.view) ?: return false
+        if (identity.token.isEmpty()) return true
+        return identity.id == work.navigationId && identity.token == work.documentToken
+    }
+
+    private suspend fun readDocumentIdentity(view: WebView): DocumentIdentity? {
+        val deferred = kotlinx.coroutines.CompletableDeferred<String?>()
+        val started = try {
+            view.evaluateJavascript(NavigationWatch.IDENTITY) { deferred.complete(it) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (!started) return null
+        val raw = kotlinx.coroutines.withTimeoutOrNull(2_000L) { deferred.await() } ?: return null
+        val text = unwrapJsResult(raw) ?: return null
+        val json = parseProbe(text) ?: return null
+        return DocumentIdentity(json.optLong("id"), json.optString("token"))
+    }
+
+    private suspend fun failNavigation(
+        observation: NavigationObservation,
+        scriptFailed: Boolean = false,
+    ) {
+        val note = NavigationWatch.failureNote(observation, scriptFailed)
         mutex.withLock {
             if (_state.value !is SessionState.Opening) return
             val gameId = _activeGameId.value ?: return
@@ -1510,6 +1815,9 @@ class SessionController(
                 view = view,
                 url = url,
                 loadToken = finishToken,
+                navigationId = navigationId,
+                navigationEpoch = seenEpoch,
+                documentToken = tokenFor(navigationId),
             )
         } ?: return
         try {
@@ -1697,6 +2005,7 @@ class SessionController(
         // A duplicate onPageFinished for the storage-bootstrap document arrives
         // after beginGameLoadLocked flips openStep to LOAD_GAME. Awaiting
         // readiness there holds handlingDocument and can drop the real finish.
+        if (_state.value !is SessionState.Opening || openStep != OpenStep.LOAD_GAME) return
         if (shouldIgnoreAsBootstrap(work)) {
             recordDiagnostic(
                 DiagnosticSeverity.INFO,
@@ -1713,58 +2022,8 @@ class SessionController(
             )
             return
         }
-        val initialProbe = productionDocumentProbe(work)
-        recordDiagnostic(
-            DiagnosticSeverity.INFO,
-            "readiness",
-            "document-complete probe=$initialProbe",
-        )
-        loadTimeline.append(
-            loadToken = work.loadToken,
-            phase = documentGate.phase.name,
-            state = _state.value.toString(),
-            category = "readiness",
-            message = "document-complete probe=$initialProbe",
-        )
-        val ready = awaitGameReady(work)
-        val promoting = promotionPayload
-        if (promoting != null) {
-            completePromotionAfterLoad(work, promoting, ready)
-            return
-        }
-        val settledProbe = productionDocumentProbe(work)
-        val nativeRejected = ready && rejectUnverifiedNativeLoad(work)
-        val continueWatch = mutex.withLock {
-            if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) return
-            if (nativeRejected) {
-                false
-            } else if (ready) {
-                transitionTo(SessionState.Playing, work.gameId)
-                Log.d(TAG, "handleDocument: Playing ${work.gameId} url=${work.url}")
-                loadTimeline.append(
-                    loadToken = work.loadToken,
-                    phase = documentGate.phase.name,
-                    state = "Playing",
-                    category = "readiness",
-                    message = "ready probe=$settledProbe",
-                )
-                false
-            } else {
-                val note = "Adapter was not ready after loading ${work.url}. The page was left in place and was not restored."
-                rememberFailure(work, note)
-                true
-            }
-        }
-        if (continueWatch) {
-            recordDiagnostic(
-                DiagnosticSeverity.WARNING,
-                "readiness",
-                "Adapter was not ready after loading ${work.url}. The page was left in place and was not restored. " +
-                    "probe=$settledProbe console=${_consoleLines.value.takeLast(5)}",
-            )
-            freezeBlankScreen("initial-readiness-miss", work, settledProbe)
-            watchReadiness(work)
-        }
+        if (_state.value !is SessionState.Opening || openStep != OpenStep.LOAD_GAME) return
+        finalizeGameDocument(work, alreadyReady = false, source = "page-finished")
     }
 
     private fun watchReadiness(work: ReadyWork) {
@@ -1786,15 +2045,19 @@ class SessionController(
             val nativeRejected = ready &&
                 openStep == OpenStep.LOAD_GAME &&
                 rejectUnverifiedNativeLoad(work)
-            mutex.withLock {
+            val entered = mutex.withLock {
                 if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) {
-                    return@withLock
+                    false
+                } else if (nativeRejected || !ready || openStep != OpenStep.LOAD_GAME) {
+                    false
+                } else {
+                    enterPlayingLocked(work, "readiness-watch", "watch")
                 }
-                if (nativeRejected) return@withLock
-                if (ready && openStep == OpenStep.LOAD_GAME) {
-                    transitionTo(SessionState.Playing, work.gameId)
-                    return@withLock
-                }
+            }
+            if (entered) {
+                navigationWatch?.cancel()
+                navigationWatch = null
+                return@launch
             }
             val probe = productionDocumentProbe(work, chromeOverride = "recovery")
             mutex.withLock {
@@ -4594,6 +4857,22 @@ class SessionController(
         val view: WebView,
         val url: String,
         val loadToken: Int,
+        val navigationId: Long = -1,
+        val navigationEpoch: Int = -1,
+        val documentToken: String = "",
+    )
+
+    private data class ProbeSample(
+        val observation: NavigationObservation,
+        val summary: String,
+        val milestone: String,
+        val scriptFailed: Boolean,
+        val foreignDocument: Boolean,
+    )
+
+    private data class DocumentIdentity(
+        val id: Long,
+        val token: String,
     )
 
     private data class PendingFinish(

@@ -4239,7 +4239,7 @@ class SessionControllerTest {
         assertEquals(0, captures)
         assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
         assertNull(session.sessionError.value)
-        assertTrue(session.diagnostic.value!!.note.contains("opening"))
+        assertTrue(session.diagnostic.value!!.note.contains("ready"))
         session.forceCloseForTest()
     }
 
@@ -4254,7 +4254,10 @@ class SessionControllerTest {
         assertEquals(SessionState.Opening, session.state.value)
         session.applyNavigationObservationForTest(NavigationObservation.PLAYABLE, 0L)
         assertEquals(SessionState.Playing, session.state.value)
+        assertTrue(session.diagnostic.value!!.note.contains("ready"))
         assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.onMainFrameFinished("https://lodev.org/etherealfarm/")
+        assertEquals(SessionState.Playing, session.state.value)
         session.forceCloseForTest()
     }
 
@@ -4284,6 +4287,7 @@ class SessionControllerTest {
         session.applyNavigationObservationForTest(NavigationObservation.NAVIGATION_PENDING, 9_000L)
         assertEquals(SessionState.Opening, session.state.value)
         assertTrue(session.navigationStatus.value.contains("Trying once more"))
+        assertTrue(session.archivedReport.value!!.contains("retryReason=uncommitted"))
         session.applyNavigationObservationForTest(NavigationObservation.NATIVE_OFFLINE_COMPUTING, 60_000L)
         assertEquals(SessionState.Opening, session.state.value)
         assertTrue(session.navigationStatus.value.contains("computing"))
@@ -4296,6 +4300,69 @@ class SessionControllerTest {
         assertTrue(again.archivedReport.value!!.contains("did not finish loading"))
         session.forceCloseForTest()
         again.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealCommittedLoadingIsNotReloadedAtEightSeconds() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        session.applyNavigationObservationForTest(
+            NavigationObservation.DOCUMENT_LOADING,
+            elapsedMs = 9_000L,
+            milestoneAgeMs = 1_000L,
+        )
+        assertEquals(SessionState.Opening, session.state.value)
+        assertTrue(session.navigationStatus.value.contains("loading"))
+        assertFalse(session.navigationStatus.value.contains("Trying once more"))
+        session.applyNavigationObservationForTest(
+            NavigationObservation.DOCUMENT_LOADING,
+            elapsedMs = 31_000L,
+            milestoneAgeMs = 31_000L,
+        )
+        assertEquals(SessionState.Opening, session.state.value)
+        assertTrue(session.archivedReport.value!!.contains("retryReason=no-progress"))
+        session.applyNavigationObservationForTest(NavigationObservation.PLAYABLE, 1_000L)
+        assertEquals(SessionState.Playing, session.state.value)
+        assertTrue(session.archivedReport.value!!.contains("retryReason=no-progress"))
+        assertTrue(session.diagnosticReport().contains("retry outcome=playing"))
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealScriptErrorRetriesOnceThenFailsWithoutASecondRetry() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        session.applyNavigationObservationForTest(
+            NavigationObservation.DOCUMENT_LOADING,
+            elapsedMs = 2_000L,
+            milestoneAgeMs = 500L,
+            scriptFailed = true,
+        )
+        assertEquals(SessionState.Opening, session.state.value)
+        assertTrue(session.navigationStatus.value.contains("Trying once more"))
+        assertTrue(session.archivedReport.value!!.contains("retryReason=script-error"))
+        session.applyNavigationObservationForTest(
+            NavigationObservation.DOCUMENT_LOADING,
+            elapsedMs = 2_000L,
+            milestoneAgeMs = 500L,
+            scriptFailed = true,
+        )
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        assertTrue(session.diagnostic.value!!.note.contains("script on the game page failed"))
+        assertFalse(session.navigationStatus.value.contains("Trying once more"))
+        val reports = java.io.File(
+            ApplicationProvider.getApplicationContext<android.content.Context>().filesDir,
+            "hub-diagnostics",
+        ).listFiles()?.map { it.readText() }.orEmpty()
+        assertTrue(reports.any { it.contains("retryReason=script-error") })
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
     }
 
     @Test

@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.Profile
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.example.hub.games.DocumentLayout
@@ -28,6 +29,7 @@ import com.example.hub.session.DiagnosticSeverity
 import com.example.hub.session.DocumentGate
 import com.example.hub.session.NavClaim
 import com.example.hub.session.NavEvent
+import com.example.hub.session.NavigationWatch
 import com.example.hub.session.SessionState
 import com.example.hub.session.StorageBootstrap
 import com.example.hub.session.attributeNavigation
@@ -167,6 +169,12 @@ fun WebViewHost(
                             val current = view.tag as? Slot ?: return
                             val claim = acceptClaim(current, url, NavEvent.STARTED)
                             Log.d(TAG, "WebViewHost: onPageStarted url=$url claim=${claim?.navigationId} gameId=$gameId")
+                            if (claim != null) {
+                                view.evaluateJavascript(
+                                    NavigationWatch.observerScript(claim.navigationId, claim.documentToken),
+                                    null,
+                                )
+                            }
                             if (claim == null || StorageBootstrap.isBootstrapUrl(url)) return
                             if (isSharkUrl(url)) {
                                 view.evaluateJavascript(sharkDocumentStartScript(), null)
@@ -373,6 +381,8 @@ private fun navigate(
     }
     slot.layoutAppliedForUrl = null
     slot.appliedPageZoom = -1
+    val documentToken = "${spec.navigationId}t${System.nanoTime()}"
+    installNavigationObserver(webView, slot, url, spec.navigationId, documentToken)
     val claim = NavClaim(
         navigationId = spec.navigationId,
         loadToken = loadToken,
@@ -380,6 +390,7 @@ private fun navigate(
         webViewGeneration = spec.webViewGeneration,
         url = url,
         document = spec.document.name,
+        documentToken = documentToken,
     )
     synchronized(slot.claims) { slot.claims.addLast(claim) }
     slot.appliedLoadToken = loadToken
@@ -395,8 +406,9 @@ private fun navigate(
     }
     val message =
         "loadUrl $outcome reason=$reason nav=${claim.navigationId} token=$loadToken " +
-            "epoch=$navigationEpoch doc=${claim.document} instance=${slot.instanceId} " +
-            "attached=${webView.isAttachedToWindow} size=${webView.width}x${webView.height} url=$url"
+            "epoch=$navigationEpoch doc=${claim.document} docToken=${claim.documentToken} " +
+            "instance=${slot.instanceId} attached=${webView.isAttachedToWindow} " +
+            "size=${webView.width}x${webView.height} url=$url"
     Log.d(TAG, "WebViewHost: $message")
     onExplicitLoad(reason)
     onNavigationTrace(message)
@@ -465,6 +477,35 @@ private fun ensureLayoutListener(webView: WebView) {
 internal fun isSharkUrl(url: String?): Boolean = url?.contains("shark-incremental") == true
 
 internal fun isEtherealUrl(url: String?): Boolean = url?.contains("etherealfarm") == true
+
+private fun installNavigationObserver(
+    webView: WebView,
+    slot: Slot,
+    url: String,
+    navigationId: Long,
+    token: String,
+) {
+    slot.navigationScript?.let { handler ->
+        runCatching { handler.remove() }
+    }
+    slot.navigationScript = null
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+    val rules = originRules(url)
+    if (rules.isEmpty()) return
+    slot.navigationScript = runCatching {
+        WebViewCompat.addDocumentStartJavaScript(
+            webView,
+            NavigationWatch.observerScript(navigationId, token),
+            rules,
+        )
+    }.getOrNull()
+}
+
+private fun originRules(url: String?): Set<String> {
+    if (url.isNullOrBlank()) return emptySet()
+    val match = Regex("^(https?)://([^/]+)").find(url) ?: return emptySet()
+    return setOf("${match.groupValues[1]}://${match.groupValues[2]}")
+}
 
 internal fun installEtherealDocumentStart(webView: WebView, url: String?): Boolean {
     if (!isEtherealUrl(url) || url.isNullOrBlank()) return false
@@ -907,6 +948,7 @@ private class Slot(
     var layoutBridge: LayoutReservationBridge? = null,
     var instanceId: Int = 0,
     var onTrace: ((String) -> Unit)? = null,
+    var navigationScript: ScriptHandler? = null,
     val claims: ArrayDeque<NavClaim> = ArrayDeque(),
 )
 

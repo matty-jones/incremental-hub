@@ -79,6 +79,81 @@ class NavigationReliabilityTest {
         assertTrue(NavigationWatch.canReload(NavigationObservation.BOOTSTRAP_VISIBLE))
         assertTrue(!NavigationWatch.canReload(NavigationObservation.NATIVE_OFFLINE_COMPUTING))
         assertTrue(!NavigationWatch.canReload(NavigationObservation.PLAYABLE))
+        assertEquals(
+            NavigationObservation.JAVASCRIPT_UNAVAILABLE,
+            NavigationWatch.classify(raw = null, gameUrl = game, timedOut = false),
+        )
+    }
+
+    @Test
+    fun committedLoadingDocumentIsNotAnUncommittedNavigation() {
+        val game = "https://lodev.org/etherealfarm/"
+        val loading = JSONObject()
+            .put("href", game)
+            .put("ready", "loading")
+            .put("prefix", false)
+            .put("button", false)
+            .put("render", 0)
+            .put("children", 1)
+            .toString()
+        assertEquals(
+            NavigationObservation.DOCUMENT_LOADING,
+            NavigationWatch.classify(loading, game, timedOut = false, committed = true),
+        )
+        assertEquals(
+            NavigationObservation.NAVIGATION_PENDING,
+            NavigationWatch.classify(loading, game, timedOut = false, committed = false),
+        )
+        assertTrue(!NavigationWatch.canReload(NavigationObservation.DOCUMENT_LOADING))
+        val visible = JSONObject(loading).put("button", true).put("render", 2).toString()
+        assertEquals(
+            NavigationObservation.DOCUMENT_LOADING,
+            NavigationWatch.classify(visible, game, timedOut = false, committed = true),
+        )
+        assertTrue(NavigationWatch.scriptFailed(
+            JSONObject(loading).put("errors", org.json.JSONArray().put("Missing script")).toString(),
+        ))
+        assertTrue(!NavigationWatch.scriptFailed(visible))
+    }
+
+    @Test
+    fun finishBeforeStartStaysWithThePreviousSameUrlClaim() {
+        val game = "https://lodev.org/etherealfarm/"
+        val first = NavClaim(
+            navigationId = 3,
+            loadToken = 1,
+            navigationEpoch = 0,
+            webViewGeneration = 0,
+            url = game,
+            document = "game",
+            documentToken = "3t1",
+            started = true,
+            committed = true,
+        )
+        val second = NavClaim(
+            navigationId = 4,
+            loadToken = 2,
+            navigationEpoch = 0,
+            webViewGeneration = 0,
+            url = game,
+            document = "game",
+            documentToken = "4t2",
+        )
+        val finished = attributeNavigation(listOf(first, second), game, NavEvent.FINISHED)
+        assertEquals(3L, finished.claim!!.navigationId)
+        assertTrue(finished.claim.finished)
+        assertEquals("3t1", finished.claim.documentToken)
+        val started = attributeNavigation(listOf(finished.claim, second), game, NavEvent.STARTED)
+        assertEquals(4L, started.claim!!.navigationId)
+        assertTrue(started.claim.started)
+        assertTrue(!started.claim.finished)
+        val ambiguous = attributeNavigation(
+            listOf(first, second.copy(started = true, committed = true)),
+            game,
+            NavEvent.FINISHED,
+        )
+        assertNull(ambiguous.claim)
+        assertEquals("ambiguous-finish", ambiguous.staleReason)
     }
 
     @Test
