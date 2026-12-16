@@ -34,4 +34,6 @@ data class SaveDiagnostic(
     val storedCapturedAtMillis: Long? = null,
     val livePinnedAtMillis: Long? = null,
     val webViewLeftUntouched: Boolean = false,
+    val runtimeVerified: Boolean = true,
+    val checkpointSequence: Long? = null,
 )

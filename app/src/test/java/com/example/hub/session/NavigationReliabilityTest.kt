@@ -178,4 +178,34 @@ class NavigationReliabilityTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun resourceSummaryKeepsRevalidationSizeAndStatus() {
+        val resources = org.json.JSONArray()
+            .put(
+                JSONObject()
+                    .put("name", "https://lodev.org/etherealfarm/minified.js?v=20261108")
+                    .put("kind", "script")
+                    .put("status", 304)
+                    .put("start", 10)
+                    .put("responseStart", 90)
+                    .put("responseEnd", 95)
+                    .put("duration", 85)
+                    .put("transfer", 300)
+                    .put("encoded", 300)
+                    .put("decoded", 1_157_326)
+                    .put("delivery", "cache"),
+            )
+        val raw = JSONObject()
+            .put("ready", "loading")
+            .put("href", "https://lodev.org/etherealfarm/")
+            .put("resources", resources)
+            .put("scripts", org.json.JSONArray().put(JSONObject().put("src", "minified.js?v=20261108").put("outcome", "seen")))
+            .toString()
+        val summary = NavigationWatch.summarise(raw, evalMs = 8, callback = "ok", committed = true)
+        assertTrue(summary.contains("status=304"))
+        assertTrue(summary.contains("decoded=1157326"))
+        assertTrue(summary.contains("transfer=300"))
+        assertTrue(summary.contains("minified.js"))
+    }
 }

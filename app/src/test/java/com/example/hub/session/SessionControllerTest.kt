@@ -23,6 +23,7 @@ import com.example.hub.games.PayloadDigest
 import com.example.hub.games.PeekOutcome
 import com.example.hub.games.ProgressionClass
 import com.example.hub.games.SaveComparison
+import com.example.hub.games.RuntimeDecision
 import com.example.hub.games.RuntimeVerdict
 import com.example.hub.games.SaveEnvelope
 import com.example.hub.games.SharkParseKind
@@ -4324,9 +4325,14 @@ class SessionControllerTest {
         )
         assertEquals(SessionState.Opening, session.state.value)
         assertTrue(session.archivedReport.value!!.contains("retryReason=no-progress"))
+        assertTrue(session.archivedReport.value!!.contains("storageBootstrap="))
+        assertTrue(session.archivedReport.value!!.contains("intended=${PayloadDigest.sha256(stored)}"))
+        assertFalse(session.archivedReport.value!!.contains("runtimeVerdict="))
         session.applyNavigationObservationForTest(NavigationObservation.PLAYABLE, 1_000L)
         assertEquals(SessionState.Playing, session.state.value)
         assertTrue(session.archivedReport.value!!.contains("retryReason=no-progress"))
+        assertTrue(session.diagnosticReport().contains("runtimeVerdict=ACCEPTED"))
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
         assertTrue(session.diagnosticReport().contains("retry outcome=playing"))
         session.forceCloseForTest()
     }
@@ -4614,11 +4620,205 @@ class SessionControllerTest {
         fe.forceCloseForTest()
     }
 
+    @Test
+    fun etherealFreshMemoryDoesNotAuthorizePlayingOrCapture() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored).copy(highWaterSnapshotId = "hw-farm"))
+        val snapshots = StubSnapshotDao()
+        var captures = 0
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            capture = { _, _ ->
+                captures += 1
+                stored
+            },
+            snapshots = snapshots,
+            nativeLoad = { _, _, intended -> freshRuntime(intended) },
+        )
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        assertEquals(0, session.cadenceStartCount)
+        assertEquals(0, captures)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertEquals("hw-farm", dao.get("ethereal-farm")!!.highWaterSnapshotId)
+        assertFalse(session.writesReleasedForTest)
+        assertTrue(session.diagnosticReport().contains("holdWrites=true"))
+        assertTrue(session.diagnosticReport().contains("runtimeVerdict=REJECTED"))
+        assertTrue(snapshots.history("ethereal-farm").any {
+            it.reason == SnapshotReasons.DIAGNOSTIC_BACKUP && it.payload == stored
+        })
+        val sequence = session.diagnostic.value!!.checkpointSequence
+        assertNotNull(sequence)
+        session.requestCheckpointExport()
+        assertEquals(stored, session.exportedSnapshot.value)
+        session.requestCapture()
+        session.requestForceSavePrompt()
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertTrue(session.sessionError.value!!.contains("not verified") || session.sessionError.value!!.contains("not the saved checkpoint"))
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealDeferredRuntimeStaysOutOfPlayingUntilItIsAccepted() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        var calls = 0
+        val snapshots = StubSnapshotDao()
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            snapshots = snapshots,
+            nativeLoad = { _, _, intended ->
+                calls += 1
+                if (calls == 1) {
+                    EtherealFarmProgress.verifyRuntime(
+                        intended,
+                        EtherealFarmProgress.matchingObservation(intended).copy(computing = true),
+                    )
+                } else {
+                    EtherealFarmProgress.verifyRuntime(intended, EtherealFarmProgress.matchingObservation(intended))
+                }
+            },
+        )
+        session.runtimePollMs = 60_000L
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertEquals(SessionState.Opening, session.state.value)
+        assertEquals(0, session.cadenceStartCount)
+        assertTrue(session.navigationStatus.value.contains("computing") || session.navigationStatus.value.contains("Checking"))
+        session.expireRuntimeVerificationForTest()
+        assertEquals(SessionState.RecoveryRequired, session.state.value)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        assertNotNull(session.diagnostic.value!!.checkpointSequence)
+        session.requestCheckpointExport()
+        assertEquals(stored, session.exportedSnapshot.value)
+        session.forceCloseForTest()
+
+        calls = 0
+        val resumed = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            nativeLoad = { _, _, intended ->
+                calls += 1
+                if (calls == 1) {
+                    EtherealFarmProgress.verifyRuntime(
+                        intended,
+                        EtherealFarmProgress.matchingObservation(intended).copy(computing = true),
+                    )
+                } else {
+                    EtherealFarmProgress.verifyRuntime(intended, EtherealFarmProgress.matchingObservation(intended))
+                }
+            },
+        )
+        resumed.runtimePollMs = 60_000L
+        resumed.open("ethereal-farm")
+        finishEthereal(resumed)
+        assertEquals(SessionState.Opening, resumed.state.value)
+        resumed.recheckRuntimeForTest()
+        assertEquals(SessionState.Playing, resumed.state.value)
+        assertTrue(resumed.writesReleasedForTest)
+        assertTrue(resumed.diagnosticReport().contains("runtimeVerdict=ACCEPTED"))
+        resumed.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealDifferentStartIsRejectedAndALegacySaveIsNotCorrupt() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val rejected = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            nativeLoad = { _, _, intended ->
+                val shifted = EtherealFarmProgress.matchingObservation(intended).let { seen ->
+                    seen.copy(memory = seen.memory.copy(start = seen.memory.start!!.add(java.math.BigDecimal.TEN)))
+                }
+                EtherealFarmProgress.verifyRuntime(intended, shifted)
+            },
+        )
+        rejected.open("ethereal-farm")
+        finishEthereal(rejected)
+        assertEquals(SessionState.RecoveryRequired, rejected.state.value)
+        assertTrue(rejected.diagnosticReport().contains("runtimeVerdict=REJECTED"))
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        rejected.forceCloseForTest()
+
+        val legacy = etherealHeaderEnvelope(4, 'E')
+        dao.upsert(etherealInstance(legacy))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(legacy) })
+        session.open("ethereal-farm")
+        finishEthereal(session)
+        assertEquals(SessionState.Playing, session.state.value)
+        val report = session.diagnosticReport()
+        assertTrue(report.contains("runtimeVerdict=ACCEPTED"))
+        assertTrue(report.contains("reason=legacy"))
+        assertFalse(report.contains("corrupt"))
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun etherealPlayablePageWithADeferredRuntimeDoesNotEnterPlaying() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(
+            peek = { _, _ -> PeekOutcome.Value(stored) },
+            nativeLoad = { _, _, intended ->
+                EtherealFarmProgress.verifyRuntime(
+                    intended,
+                    EtherealFarmProgress.RuntimeObservation(
+                        saveFound = false,
+                        stateFound = false,
+                        computing = false,
+                        recovery = false,
+                        memory = EtherealFarmProgress.RuntimeMemory(),
+                        primarySha256 = null,
+                        decoded = null,
+                        decoderCount = 0,
+                    ),
+                )
+            },
+        )
+        session.runtimePollMs = 60_000L
+        session.open("ethereal-farm")
+        session.registerWebView(WebView(ApplicationProvider.getApplicationContext()))
+        session.onMainFrameFinished("https://lodev.org/etherealfarm/")
+        session.applyNavigationObservationForTest(NavigationObservation.PLAYABLE, 0L)
+        assertEquals(SessionState.Opening, session.state.value)
+        assertEquals(0, session.cadenceStartCount)
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
+    }
+
+    private fun freshRuntime(intended: String?): RuntimeDecision {
+        val primary = EtherealFarmProgress.intendedPrimary(intended)
+        return EtherealFarmProgress.verifyRuntime(
+            intended,
+            EtherealFarmProgress.RuntimeObservation(
+                saveFound = true,
+                stateFound = true,
+                computing = false,
+                recovery = true,
+                memory = EtherealFarmProgress.RuntimeMemory(
+                    start = "1700001000".toBigDecimal(),
+                    ticks = java.math.BigInteger.ZERO,
+                    runtime = java.math.BigDecimal.ZERO,
+                    tree = java.math.BigDecimal.ZERO,
+                    tree2 = java.math.BigDecimal.ZERO,
+                    planted = java.math.BigDecimal.ZERO,
+                    resets = java.math.BigDecimal.ZERO,
+                    paused = false,
+                ),
+                primarySha256 = primary?.let(PayloadDigest::sha256),
+                decoded = null,
+                decoderCount = 0,
+            ),
+        )
+    }
+
     private fun etherealSession(
         peek: suspend (WebView, com.example.hub.games.GameAdapter) -> PeekOutcome,
         readiness: suspend (WebView, com.example.hub.games.GameAdapter) -> Boolean = { _, _ -> true },
         capture: (suspend (WebView?, com.example.hub.games.GameAdapter) -> String?)? = null,
         restore: (suspend (WebView, com.example.hub.games.GameAdapter, String) -> Boolean)? = null,
+        snapshots: SnapshotDao? = null,
+        nativeLoad: (suspend (WebView, com.example.hub.games.GameAdapter, String?) -> RuntimeDecision)? = null,
     ): SessionController {
         registry.injectGame(StubGame("ethereal-farm", "https://lodev.org/etherealfarm/"))
         return controllerWithoutDocumentHook(
@@ -4626,6 +4826,13 @@ class SessionControllerTest {
             peek = peek,
             capture = capture,
             restore = restore,
+            snapshots = snapshots,
+            nativeLoad = nativeLoad ?: { _, _, intended ->
+                EtherealFarmProgress.verifyRuntime(
+                    intended,
+                    EtherealFarmProgress.matchingObservation(intended),
+                )
+            },
         )
     }
 
@@ -4706,6 +4913,7 @@ class SessionControllerTest {
         snapshots: SnapshotDao? = null,
         adapterForTest: ((String) -> com.example.hub.games.GameAdapter?)? = null,
         onSnapshotSaved: ((GameInstance) -> Unit)? = null,
+        nativeLoad: (suspend (WebView, com.example.hub.games.GameAdapter, String?) -> RuntimeDecision)? = null,
     ): SessionController {
         return SessionController(
             context = ApplicationProvider.getApplicationContext(),
@@ -4725,6 +4933,7 @@ class SessionControllerTest {
             runtimeCheck = runtime,
             onBootstrapWrite = onWrite,
             adapterForTest = adapterForTest,
+            nativeLoadCheck = nativeLoad,
         )
     }
 

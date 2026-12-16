@@ -27,7 +27,7 @@ class EtherealFarmAdapterTest {
         val result = GameDefinitionValidator().validate(definition.readText())
         assertTrue(result.errors.joinToString(), result.valid)
         assertEquals("ethereal-farm-adapter", adapter.adapterId)
-        assertEquals("1.1.0", adapter.adapterVersion)
+        assertEquals("1.2.0", adapter.adapterVersion)
         assertTrue(adapter.usesSaveEnvelope)
         assertEquals(EtherealFarmSave.PRIMARY, adapter.storageKey)
         assertNull(adapter.qualificationFixture)
@@ -227,7 +227,7 @@ class EtherealFarmAdapterTest {
             EtherealFarmProgress.nativeLoad(intended, bootSeen = true, hadPrimary = false, bootPrimary = null, currentPrimary = null),
         )
         assertEquals(
-            RuntimeVerdict.ACCEPTED,
+            RuntimeVerdict.DEFERRED,
             EtherealFarmProgress.nativeLoad(intended, bootSeen = true, hadPrimary = true, bootPrimary = primary, currentPrimary = null),
         )
         val freshPrimary = SaveEnvelope.decode(
@@ -246,6 +246,125 @@ class EtherealFarmAdapterTest {
             RuntimeVerdict.ACCEPTED,
             EtherealFarmProgress.nativeLoad(null, bootSeen = true, hadPrimary = false, bootPrimary = null, currentPrimary = null),
         )
+    }
+
+    @Test
+    fun runtimeVerdictRequiresMemoryAndDoesNotTreatAMissingSidecarAsCorrupt() {
+        val intended = measured(ticks = "500", runtime = "100")
+        val primary = (SaveEnvelope.decode(intended, adapter.envelopePolicy()) as EnvelopeDecode.Ok)
+            .bundle.slot(EtherealFarmSave.PRIMARY)!!.value!!
+        val same = runtimeMemory("1700000000", "500", "100")
+        val matched = EtherealFarmProgress.verifyRuntime(intended, runtimeObservation(same, PayloadDigest.sha256(primary)))
+        assertEquals(RuntimeVerdict.ACCEPTED, matched.verdict)
+        assertEquals("sidecar-SAME", matched.reason)
+
+        val ahead = EtherealFarmProgress.verifyRuntime(
+            intended,
+            runtimeObservation(runtimeMemory("1700000000", "800", "120"), PayloadDigest.sha256(primary)),
+        )
+        assertEquals(RuntimeVerdict.ACCEPTED, ahead.verdict)
+        assertEquals("sidecar-AHEAD", ahead.reason)
+
+        val fresh = EtherealFarmProgress.verifyRuntime(
+            intended,
+            runtimeObservation(
+                runtimeMemory("1700001000", "0", "0", tree = "0", planted = "0"),
+                PayloadDigest.sha256(primary),
+                recovery = true,
+            ),
+        )
+        assertEquals(RuntimeVerdict.REJECTED, fresh.verdict)
+        assertFalse(fresh.reason.contains("corrupt"))
+
+        val otherGame = EtherealFarmProgress.verifyRuntime(
+            intended,
+            runtimeObservation(runtimeMemory("1700001001", "500", "100"), PayloadDigest.sha256(primary)),
+        )
+        assertEquals(RuntimeVerdict.REJECTED, otherGame.verdict)
+        assertEquals("sidecar-DIFFERENT", otherGame.reason)
+
+        val computing = EtherealFarmProgress.verifyRuntime(
+            intended,
+            runtimeObservation(same, PayloadDigest.sha256(primary), computing = true),
+        )
+        assertEquals(RuntimeVerdict.DEFERRED, computing.verdict)
+        assertEquals("computing", computing.reason)
+
+        val missing = EtherealFarmProgress.verifyRuntime(
+            intended,
+            runtimeObservation(same, PayloadDigest.sha256(primary), stateFound = false),
+        )
+        assertEquals(RuntimeVerdict.DEFERRED, missing.verdict)
+
+        val headerPrimary = modern(525445, 4, 'E')
+        val headerOnly = envelope(headerPrimary, progress = null)
+        val legacyMemory = runtimeMemory("1", EtherealFarmProgress.ticksForCode(4).toString(), "1", tree = "1", planted = "1")
+        val legacy = EtherealFarmProgress.verifyRuntime(
+            headerOnly,
+            runtimeObservation(legacyMemory, PayloadDigest.sha256(headerPrimary)),
+        )
+        assertEquals(RuntimeVerdict.ACCEPTED, legacy.verdict)
+        assertEquals("legacy", legacy.reason)
+        assertFalse(legacy.reason.contains("corrupt"))
+
+        val versionOne = envelope(
+            headerPrimary,
+            org.json.JSONObject().put("v", 1).put("start", "1").put("ticks", "1500").put("runtime", "1").toString(),
+        )
+        val versionOneDecision = EtherealFarmProgress.verifyRuntime(
+            versionOne,
+            runtimeObservation(legacyMemory, PayloadDigest.sha256(headerPrimary)),
+        )
+        assertEquals(RuntimeVerdict.ACCEPTED, versionOneDecision.verdict)
+        assertFalse(versionOneDecision.reason.contains("corrupt"))
+
+        val decodedSame = EtherealFarmProgress.verifyRuntime(
+            headerOnly,
+            runtimeObservation(legacyMemory, PayloadDigest.sha256(headerPrimary), decoded = legacyMemory, decoderCount = 1),
+        )
+        assertEquals(RuntimeVerdict.ACCEPTED, decodedSame.verdict)
+        assertEquals("decoded-SAME", decodedSame.reason)
+
+        val decodedOther = EtherealFarmProgress.verifyRuntime(
+            headerOnly,
+            runtimeObservation(
+                legacyMemory,
+                PayloadDigest.sha256(headerPrimary),
+                decoded = runtimeMemory("9", "1", "1", tree = "1", planted = "1"),
+                decoderCount = 1,
+            ),
+        )
+        assertEquals(RuntimeVerdict.REJECTED, decodedOther.verdict)
+        assertTrue(decodedOther.reason.startsWith("decoded-"))
+
+        val freshLegacy = EtherealFarmProgress.verifyRuntime(
+            headerOnly,
+            runtimeObservation(
+                runtimeMemory("1", "0", "0", tree = "0", planted = "0"),
+                PayloadDigest.sha256(headerPrimary),
+            ),
+        )
+        assertEquals(RuntimeVerdict.REJECTED, freshLegacy.verdict)
+        assertEquals("fresh-memory", freshLegacy.reason)
+
+        val started = EtherealFarmProgress.verifyRuntime(null, runtimeObservation(same, null))
+        assertEquals(RuntimeVerdict.ACCEPTED, started.verdict)
+        assertEquals("fresh-game", started.reason)
+    }
+
+    @Test
+    fun runtimeProbeReadsMemoryAndTheWriteHoldDoesNotSave() {
+        val probe = EtherealFarmAdapter.jsRuntimeProbe("EF")
+        assertFalse(probe.contains("saveNow"))
+        assertFalse(probe.contains("saveFn("))
+        assertTrue(probe.contains(EtherealFarmAdapter.BUNDLE_DECODE))
+        assertTrue(probe.contains("Loading failed"))
+        val held = EtherealFarmAdapter.bootScript(holdWrites = true)
+        assertTrue(held.contains("__hubEfHold"))
+        assertFalse(held.contains("saveNow"))
+        val open = EtherealFarmAdapter.JS_BOOT_OBSERVER
+        assertTrue(open.contains("__hubEfBoot"))
+        assertFalse(open.contains("prototype.getItem"))
     }
 
     @Test
@@ -375,6 +494,42 @@ class EtherealFarmAdapterTest {
             StorageSlot(EtherealFarmSave.DAILY2, null),
             StorageSlot(EtherealFarmProgress.KEY, progress),
         ),
+    )
+
+    private fun runtimeMemory(
+        start: String,
+        ticks: String,
+        runtime: String,
+        tree: String = "2",
+        planted: String = "3",
+    ): EtherealFarmProgress.RuntimeMemory = EtherealFarmProgress.RuntimeMemory(
+        start = start.toBigDecimal(),
+        ticks = ticks.toBigInteger(),
+        runtime = runtime.toBigDecimal(),
+        tree = tree.toBigDecimal(),
+        tree2 = "0".toBigDecimal(),
+        planted = planted.toBigDecimal(),
+        resets = "0".toBigDecimal(),
+        paused = false,
+    )
+
+    private fun runtimeObservation(
+        memory: EtherealFarmProgress.RuntimeMemory,
+        primarySha: String?,
+        decoded: EtherealFarmProgress.RuntimeMemory? = null,
+        decoderCount: Int = 0,
+        computing: Boolean = false,
+        stateFound: Boolean = true,
+        recovery: Boolean = false,
+    ): EtherealFarmProgress.RuntimeObservation = EtherealFarmProgress.RuntimeObservation(
+        saveFound = true,
+        stateFound = stateFound,
+        computing = computing,
+        recovery = recovery,
+        memory = memory,
+        primarySha256 = primarySha,
+        decoded = decoded,
+        decoderCount = decoderCount,
     )
 
     private fun measured(

@@ -63,6 +63,16 @@ enum class RuntimeVerdict {
     DEFERRED,
 }
 
+/** In-memory load check. Save bodies are not included. */
+data class RuntimeDecision(
+    val verdict: RuntimeVerdict,
+    val reason: String,
+    val expected: String,
+    val actual: String,
+    val computing: Boolean,
+    val evidence: String,
+)
+
 /**
  * Length and SHA-256 of a save string. The text itself is not included.
  */

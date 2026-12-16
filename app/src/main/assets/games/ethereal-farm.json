@@ -59,7 +59,7 @@
     ]
   },
   "adapterId": "ethereal-farm-adapter",
-  "adapterVersion": "1.1.0",
+  "adapterVersion": "1.2.0",
   "saveCoverage": {
     "mode": "persisted-only",
     "autosaveIntervalMs": 180000,

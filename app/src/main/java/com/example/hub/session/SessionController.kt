@@ -26,6 +26,8 @@ import com.example.hub.database.originForReason
 import com.example.hub.games.CaptureFreshness
 import com.example.hub.games.CapturePurpose
 import com.example.hub.games.EnvelopeDecode
+import com.example.hub.games.EtherealFarmAdapter
+import com.example.hub.games.EtherealFarmProgress
 import com.example.hub.games.OfflineCapability
 import com.example.hub.games.OfflineSettlement
 import com.example.hub.games.OfflineStart
@@ -37,6 +39,7 @@ import com.example.hub.games.PeekOutcome
 import com.example.hub.games.ProgressionClass
 import com.example.hub.games.combineProgression
 import com.example.hub.games.QualificationResult
+import com.example.hub.games.RuntimeDecision
 import com.example.hub.games.RuntimeVerdict
 import com.example.hub.games.SaveComparison
 import com.example.hub.games.SaveEnvelope
@@ -124,6 +127,11 @@ class SessionController(
      */
     internal val adapterForTest: ((String) -> GameAdapter?)? = null,
     private val syncOutboxDao: SyncOutboxDao? = null,
+    /**
+     * Test stand-in for [GameAdapter.confirmNativeLoad]. Production leaves this
+     * null and reads the running game. A readiness stub does not supply this.
+     */
+    internal val nativeLoadCheck: (suspend (WebView, GameAdapter, String?) -> RuntimeDecision)? = null,
 ) : LifecycleEventObserver {
 
     companion object {
@@ -232,6 +240,17 @@ class SessionController(
     private val documentTokens = ArrayDeque<Pair<Long, String>>()
     private var webViewInstanceId = 0
     private var captureCompletedThisProcess = false
+    private var nativePlayAllowed = true
+    private var runtimeWatch: Job? = null
+    private var runtimeWatchStarted = 0L
+    private var lastRuntimeLine = ""
+    private val launchNotes = ArrayDeque<String>()
+    private var notedFirstCapture = false
+    internal var writesReleasedForTest: Boolean = false
+        private set
+    internal var runtimeDeferBudgetMs: Long = NavigationWatch.READY_BUDGET_MS
+    internal var runtimePollMs: Long = 1_000L
+    internal var runtimeComputingBudgetMs: Long = 180_000L
 
     private val scope = CoroutineScope(Dispatchers.Main + Job())
     private val mutex = Mutex()
@@ -475,6 +494,14 @@ class SessionController(
             milestoneAt = 0L
             lastProbeSummary = ""
             documentTokens.clear()
+            nativePlayAllowed = true
+            runtimeWatch?.cancel()
+            runtimeWatch = null
+            runtimeWatchStarted = 0L
+            lastRuntimeLine = ""
+            launchNotes.clear()
+            notedFirstCapture = false
+            writesReleasedForTest = false
             _navigationStatus.value = "Opening"
             documentGate.phase = DocumentPhase.PEEK
             documentGate.payload = null
@@ -509,6 +536,12 @@ class SessionController(
                     return
                 }
                 setCaptureSuppressed(true)
+                if (chosenPayload.isNullOrBlank()) {
+                    chosenPayload = instanceDao.get(gameId)?.snapshotPayload
+                }
+                val hold = activeAdapter is EtherealFarmAdapter
+                if (hold) nativePlayAllowed = false
+                documentGate.edit { it.copy(holdWrites = hold) }
                 openStep = OpenStep.LOAD_GAME
                 documentGate.phase = DocumentPhase.GAME
                 gameDocumentLoads = 1
@@ -771,6 +804,11 @@ class SessionController(
                 _vaultPlan.value = null
             }
         }
+    }
+
+    fun requestCheckpointExport() {
+        val sequence = _diagnostic.value?.checkpointSequence ?: return
+        requestSnapshotExport(sequence)
     }
 
     fun requestSnapshotExport(sequence: Long) {
@@ -1257,7 +1295,8 @@ class SessionController(
         }
     }
 
-    private fun retryNavigation(reason: String) {
+    private suspend fun retryNavigation(reason: String) {
+        noteStorageFingerprint("before-retry")
         archiveAttempt(reason)
         navigationRetries += 1
         navigationWatchStarted = System.currentTimeMillis()
@@ -1271,6 +1310,10 @@ class SessionController(
             "navigation retry ${navigationRetries} step=$openStep reason=$reason",
         )
         retryNavigationLocked()
+        noteLaunch(
+            "retry-document",
+            "reason=$reason intended=${intendedSha()} holdWrites=${documentGate.current().holdWrites}",
+        )
     }
 
     private fun archiveAttempt(reason: String) {
@@ -1369,8 +1412,8 @@ class SessionController(
             navigationWatch = null
             return
         }
-        val nativeRejected = ready && rejectUnverifiedNativeLoad(work)
-        if (nativeRejected || !documentStillCurrent(work)) return
+        val nativeVerdict = if (ready) authorizeNativePlay(work) else RuntimeVerdict.ACCEPTED
+        if (nativeVerdict != RuntimeVerdict.ACCEPTED || !documentStillCurrent(work)) return
         if (!ready) {
             if (alreadyReady) return
             val settledProbe = productionDocumentProbe(work)
@@ -1413,6 +1456,8 @@ class SessionController(
         if (_state.value !is SessionState.Opening || openStep != OpenStep.LOAD_GAME) return false
         if (_activeGameId.value != work.gameId) return false
         if (work.navigationId >= 0 && work.navigationId != navId) return false
+        if (!documentTokenMatches(work)) return false
+        if (!mayEnterPlaying()) return false
         finalisedNavigationId = navId
         noteReady()
         transitionTo(SessionState.Playing, work.gameId)
@@ -1555,11 +1600,17 @@ class SessionController(
             appendLine("gameDocumentLoads=$gameDocumentLoads")
             appendLine("navId=${loadTimeline.navId}")
             if (save != null) {
+                appendLine("storageBootstrap=${save.comparison}")
                 appendLine("comparison=${save.comparison}")
                 appendLine("live=${save.liveBytes} bytes sha256=${save.liveHash} ${save.liveDetail}")
                 appendLine("stored=${save.storedBytes} bytes sha256=${save.storedHash} ${save.storedDetail}")
                 appendLine("note=${save.note}")
+                appendLine("checkpointSequence=${save.checkpointSequence ?: "none"}")
+                appendLine("runtimeVerified=${save.runtimeVerified}")
             }
+            appendLine("holdWrites=${spec.holdWrites}")
+            if (lastRuntimeLine.isNotBlank()) appendLine(lastRuntimeLine)
+            launchNotes.forEach { appendLine(it) }
             appendLine("console:")
             _consoleLines.value.forEach { appendLine("  $it") }
             appendLine("timeline:")
@@ -1845,12 +1896,16 @@ class SessionController(
                 Log.e(TAG, "readiness failed", e)
                 false
             }
+            if (ready && chosenPayload.isNullOrBlank()) {
+                chosenPayload = instanceDao.get(work.gameId)?.snapshotPayload
+            }
+            val nativeVerdict = if (ready) authorizeNativePlay(work) else RuntimeVerdict.REJECTED
             mutex.withLock {
                 if (_state.value is SessionState.Opening && _activeGameId.value == work.gameId) {
-                    if (ready) {
+                    if (ready && nativeVerdict == RuntimeVerdict.ACCEPTED && mayEnterPlaying()) {
                         transitionTo(SessionState.Playing, work.gameId)
                         Log.d(TAG, "handleDocument: Playing ${work.gameId} url=${work.url}")
-                    } else {
+                    } else if (!ready) {
                         failOpenLocked(work.gameId, "Adapter was not ready after loading ${work.url}")
                     }
                 }
@@ -1928,6 +1983,14 @@ class SessionController(
                     milestone == ProgressionClass.EQUAL ||
                     milestone == ProgressionClass.ADVANCED
             }
+        if (shouldPlay && storedSummary.standing == SaveStanding.PROGRESSED) {
+            if (!pointer.isNullOrBlank()) {
+                pinCopy(work.gameId, work.adapter, pointer, SnapshotReasons.DIAGNOSTIC_BACKUP)
+            }
+            if (!livePayload.isNullOrBlank() && livePayload != pointer) {
+                pinCopy(work.gameId, work.adapter, livePayload, SnapshotReasons.DIAGNOSTIC_BACKUP)
+            }
+        }
         if (!shouldPlay) {
             pinCopy(work.gameId, work.adapter, livePayload, SnapshotReasons.DIAGNOSTIC_BACKUP)
             if (!pointer.isNullOrBlank() && pointer != livePayload) {
@@ -1948,6 +2011,10 @@ class SessionController(
             stored != null &&
             validates(work.adapter, stored)
         val instance = instanceDao.get(work.gameId)
+        val checkpointPayload = pointer?.takeIf { it.isNotBlank() } ?: stored
+        val checkpointSequence = snapshotDao?.history(work.gameId)
+            ?.lastOrNull { it.pinned && it.payload == checkpointPayload }
+            ?.sequence
         val pinnedLiveAt = snapshotDao?.history(work.gameId)
             ?.lastOrNull { it.reason == SnapshotReasons.DIAGNOSTIC_BACKUP && it.payload == livePayload }
             ?.capturedAtMillis
@@ -1984,6 +2051,12 @@ class SessionController(
             consequence = consequence,
             storedCapturedAtMillis = instance?.lastCaptureAtMillis,
             livePinnedAtMillis = pinnedLiveAt,
+            checkpointSequence = checkpointSequence,
+        )
+        noteLaunch(
+            "storage-bootstrap",
+            "storageBootstrap=$comparison liveSha=${PayloadDigest.sha256OrAbsent(livePayload)} " +
+                "storedSha=${PayloadDigest.sha256OrAbsent(stored)}",
         )
         mutex.withLock {
             if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) return
@@ -2042,13 +2115,16 @@ class SessionController(
                 Log.e(TAG, "readiness watch failed", e)
                 false
             }
-            val nativeRejected = ready &&
-                openStep == OpenStep.LOAD_GAME &&
-                rejectUnverifiedNativeLoad(work)
+            val nativeVerdict = if (ready && openStep == OpenStep.LOAD_GAME) {
+                authorizeNativePlay(work)
+            } else {
+                RuntimeVerdict.REJECTED
+            }
+            if (nativeVerdict == RuntimeVerdict.DEFERRED) return@launch
             val entered = mutex.withLock {
                 if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) {
                     false
-                } else if (nativeRejected || !ready || openStep != OpenStep.LOAD_GAME) {
+                } else if (nativeVerdict != RuntimeVerdict.ACCEPTED || !ready || openStep != OpenStep.LOAD_GAME) {
                     false
                 } else {
                     enterPlayingLocked(work, "readiness-watch", "watch")
@@ -2059,6 +2135,7 @@ class SessionController(
                 navigationWatch = null
                 return@launch
             }
+            if (_state.value !is SessionState.Opening) return@launch
             val probe = productionDocumentProbe(work, chromeOverride = "recovery")
             mutex.withLock {
                 if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) {
@@ -2077,31 +2154,289 @@ class SessionController(
     }
 
     /**
-     * Stops play when the loaded document is a fresh or older game than the
-     * checkpoint. Unit tests that inject peek or readiness hooks skip the page.
+     * Playing requires an in-memory match when a progressed Ethereal Farm save
+     * is being resumed. Storage equality is not that match. [DEFERRED] waits.
+     * [REJECTED] keeps the checkpoint and does not capture.
      */
-    private suspend fun rejectUnverifiedNativeLoad(work: ReadyWork): Boolean {
-        if (peekClient != null || readinessCheck != null) return false
+    private suspend fun authorizeNativePlay(work: ReadyWork): RuntimeVerdict {
+        if (launchMode == LaunchMode.SAFE) {
+            nativePlayAllowed = false
+            noteLaunch("safe-open", "capture=suppressed")
+            return RuntimeVerdict.ACCEPTED
+        }
         val intended = chosenPayload
-        if (intended.isNullOrBlank()) return false
-        val verdict = try {
-            work.adapter.confirmNativeLoad(work.view, intended)
+        if (!requiresRuntimeProof(work.adapter, intended)) {
+            nativePlayAllowed = true
+            releaseWriteHold(work.view)
+            return RuntimeVerdict.ACCEPTED
+        }
+        return applyNativeDecision(work, readNativeDecision(work, intended))
+    }
+
+    private suspend fun applyNativeDecision(
+        work: ReadyWork,
+        decision: RuntimeDecision,
+    ): RuntimeVerdict {
+        noteRuntime(decision)
+        when (decision.verdict) {
+            RuntimeVerdict.ACCEPTED -> {
+                nativePlayAllowed = true
+                releaseWriteHold(work.view)
+                _diagnostic.value = _diagnostic.value?.copy(runtimeVerified = true)
+            }
+            RuntimeVerdict.REJECTED -> holdUnverified(
+                work,
+                "The running game is not the saved checkpoint, so it was not kept running. The saved copy was kept.",
+            )
+            RuntimeVerdict.DEFERRED -> {
+                nativePlayAllowed = false
+                _navigationStatus.value = if (decision.computing) {
+                    NavigationWatch.statusText(NavigationObservation.NATIVE_OFFLINE_COMPUTING)
+                } else {
+                    "Checking that this is the saved game."
+                }
+                watchRuntime(work)
+            }
+        }
+        return decision.verdict
+    }
+
+    private suspend fun readNativeDecision(
+        work: ReadyWork,
+        intended: String?,
+    ): RuntimeDecision {
+        val check = nativeLoadCheck
+        if (check != null) return check.invoke(work.view, work.adapter, intended)
+        return try {
+            val verdict = work.adapter.confirmNativeLoad(work.view, intended)
+            (work.adapter as? EtherealFarmAdapter)?.lastRuntimeDecision
+                ?: RuntimeDecision(verdict, "adapter", "", "", false, "")
         } catch (e: Exception) {
             Log.e(TAG, "native load check failed", e)
-            RuntimeVerdict.DEFERRED
+            RuntimeDecision(
+                RuntimeVerdict.DEFERRED,
+                "exception",
+                "",
+                e.javaClass.simpleName,
+                false,
+                "",
+            )
         }
-        if (verdict != RuntimeVerdict.REJECTED) return false
-        val note =
-            "The game started without the saved checkpoint, so it was not kept running. The saved copy was kept."
+    }
+
+    private fun requiresRuntimeProof(adapter: GameAdapter, intended: String?): Boolean {
+        if (intended.isNullOrBlank()) return false
+        if (adapter !is EtherealFarmAdapter) return false
+        return adapter.summarize(intended).standing == SaveStanding.PROGRESSED
+    }
+
+    private fun mayEnterPlaying(): Boolean {
+        val adapter = activeAdapter ?: return true
+        if (!requiresRuntimeProof(adapter, chosenPayload)) return true
+        if (launchMode == LaunchMode.SAFE) return true
+        return nativePlayAllowed
+    }
+
+    private fun watchRuntime(work: ReadyWork) {
+        if (runtimeWatch?.isActive == true) return
+        runtimeWatchStarted = System.currentTimeMillis()
+        runtimeWatch = scope.launch {
+            while (isActive) {
+                delay(runtimePollMs)
+                if (!documentStillCurrent(work)) return@launch
+                val decision = readNativeDecision(work, chosenPayload)
+                val elapsed = System.currentTimeMillis() - runtimeWatchStarted
+                if (decision.verdict == RuntimeVerdict.DEFERRED &&
+                    !runtimeWaitExpired(elapsed, decision.computing)
+                ) {
+                    _navigationStatus.value = if (decision.computing) {
+                        NavigationWatch.statusText(NavigationObservation.NATIVE_OFFLINE_COMPUTING)
+                    } else {
+                        "Checking that this is the saved game."
+                    }
+                    continue
+                }
+                if (decision.verdict == RuntimeVerdict.DEFERRED) {
+                    holdUnverified(
+                        work,
+                        "Hub could not verify that this is the saved game. The saved copy was kept.",
+                    )
+                    return@launch
+                }
+                val verdict = applyNativeDecision(work, decision)
+                if (verdict == RuntimeVerdict.ACCEPTED && documentStillCurrent(work)) {
+                    val entered = mutex.withLock {
+                        if (!documentStillCurrent(work)) {
+                            false
+                        } else {
+                            enterPlayingLocked(work, "runtime-watch", "verified")
+                        }
+                    }
+                    if (entered) {
+                        navigationWatch?.cancel()
+                        navigationWatch = null
+                    }
+                }
+                return@launch
+            }
+        }
+    }
+
+    internal fun runtimeWaitExpired(elapsedMs: Long, computing: Boolean): Boolean {
+        val budget = if (computing) runtimeComputingBudgetMs else runtimeDeferBudgetMs
+        return elapsedMs >= budget
+    }
+
+    internal suspend fun recheckRuntimeForTest() {
+        val gameId = _activeGameId.value ?: return
+        val adapter = activeAdapter ?: return
+        val view = webView ?: return
+        val spec = documentGate.current()
+        val work = ReadyWork(
+            gameId = gameId,
+            adapter = adapter,
+            view = view,
+            url = _launchUrl.value.orEmpty(),
+            loadToken = _loadToken.value,
+            navigationId = spec.navigationId,
+            navigationEpoch = _navigationEpoch.value,
+            documentToken = tokenFor(spec.navigationId),
+        )
+        val verdict = applyNativeDecision(work, readNativeDecision(work, chosenPayload))
+        if (verdict == RuntimeVerdict.ACCEPTED && documentStillCurrent(work)) {
+            val entered = mutex.withLock {
+                if (!documentStillCurrent(work)) false else enterPlayingLocked(work, "runtime-recheck", "verified")
+            }
+            if (entered) {
+                navigationWatch?.cancel()
+                navigationWatch = null
+            }
+        }
+    }
+
+    internal suspend fun expireRuntimeVerificationForTest() {
+        val gameId = _activeGameId.value ?: return
+        val adapter = activeAdapter ?: return
+        val view = webView ?: return
+        holdUnverified(
+            ReadyWork(
+                gameId = gameId,
+                adapter = adapter,
+                view = view,
+                url = _launchUrl.value.orEmpty(),
+                loadToken = _loadToken.value,
+                navigationId = documentGate.current().navigationId,
+                navigationEpoch = _navigationEpoch.value,
+                documentToken = tokenFor(documentGate.current().navigationId),
+            ),
+            "Hub could not verify that this is the saved game. The saved copy was kept.",
+        )
+    }
+
+    private suspend fun holdUnverified(work: ReadyWork, note: String) {
+        nativePlayAllowed = false
+        runtimeWatch?.cancel()
+        runtimeWatch = null
         mutex.withLock {
-            if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) return false
+            if (_state.value !is SessionState.Opening || _activeGameId.value != work.gameId) return
             rememberFailure(work, note)
-            recordDiagnostic(DiagnosticSeverity.WARNING, "restore", note)
+            val current = _diagnostic.value
+            _diagnostic.value = current?.copy(note = note, runtimeVerified = false, recoverAllowed = true)
+                ?: SaveDiagnostic(
+                    comparison = SaveComparison.INCONCLUSIVE,
+                    liveDetail = "Unavailable",
+                    liveBytes = 0,
+                    storedDetail = "Unavailable",
+                    storedBytes = 0,
+                    history = emptyList(),
+                    note = note,
+                    backupReady = false,
+                    recoverAllowed = true,
+                    runtimeVerified = false,
+                )
+            recordDiagnostic(DiagnosticSeverity.WARNING, "runtime", note)
             _sessionError.value = note
+            incidentDetail = note
             setCaptureSuppressed(true)
             transitionTo(SessionState.RecoveryRequired, work.gameId)
         }
-        return true
+    }
+
+    private suspend fun releaseWriteHold(view: WebView) {
+        documentGate.edit { it.copy(holdWrites = false) }
+        writesReleasedForTest = true
+        if (peekClient != null || readinessCheck != null || nativeLoadCheck != null) return
+        val deferred = kotlinx.coroutines.CompletableDeferred<String?>()
+        val started = try {
+            view.evaluateJavascript(EtherealFarmAdapter.JS_RELEASE_WRITES) { deferred.complete(it) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (!started) return
+        withTimeoutOrNull(2_000L) { deferred.await() }
+    }
+
+    private fun noteRuntime(decision: RuntimeDecision) {
+        val spec = documentGate.current()
+        lastRuntimeLine = "runtimeVerdict=${decision.verdict} reason=${decision.reason} " +
+            "expected=${decision.expected} actual=${decision.actual} " +
+            "nav=${spec.navigationId} token=${tokenFor(spec.navigationId).ifBlank { "none" }} " +
+            decision.evidence
+        recordDiagnostic(
+            if (decision.verdict == RuntimeVerdict.ACCEPTED) DiagnosticSeverity.INFO else DiagnosticSeverity.WARNING,
+            "runtime",
+            lastRuntimeLine,
+        )
+    }
+
+    private fun noteLaunch(stage: String, detail: String) {
+        val spec = documentGate.current()
+        val line = "launch stage=$stage nav=${spec.navigationId} " +
+            "token=${tokenFor(spec.navigationId).ifBlank { "none" }} $detail"
+        if (launchNotes.size >= 24) launchNotes.removeFirst()
+        launchNotes.addLast(line)
+        recordDiagnostic(DiagnosticSeverity.INFO, "launch", line)
+    }
+
+    private fun intendedSha(): String = chosenPayload?.let { PayloadDigest.sha256(it) } ?: "none"
+
+    private fun shouldHoldEtherealWrites(): Boolean {
+        val adapter = activeAdapter ?: return false
+        if (adapter !is EtherealFarmAdapter) return false
+        return launchMode == LaunchMode.SAFE || requiresRuntimeProof(adapter, chosenPayload)
+    }
+
+    private fun unverifiedRuntime(): Boolean {
+        val adapter = activeAdapter ?: return false
+        return requiresRuntimeProof(adapter, chosenPayload) && !nativePlayAllowed
+    }
+
+    private suspend fun noteStorageFingerprint(stage: String) {
+        val adapter = activeAdapter
+        if (adapter !is EtherealFarmAdapter) {
+            noteLaunch(stage, "intended=${intendedSha()}")
+            return
+        }
+        if (peekClient != null || readinessCheck != null || nativeLoadCheck != null) {
+            noteLaunch(stage, "slots=skipped intended=${intendedSha()}")
+            return
+        }
+        val view = webView
+        if (view == null) {
+            noteLaunch(stage, "slots=unread intended=${intendedSha()}")
+            return
+        }
+        val deferred = kotlinx.coroutines.CompletableDeferred<String?>()
+        val started = try {
+            view.evaluateJavascript(EtherealFarmAdapter.jsSlotFingerprint()) { deferred.complete(it) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+        val raw = if (started) withTimeoutOrNull(2_000L) { deferred.await() } else null
+        val brief = raw?.trim()?.trim('"')?.take(420) ?: "unread"
+        noteLaunch(stage, "slots=$brief intended=${intendedSha()}")
     }
 
     /**
@@ -2343,6 +2678,8 @@ class SessionController(
             return
         }
         if (vaultBranchConfirmed) {
+            nativePlayAllowed = true
+            releaseWriteHold(work.view)
             finishVaultBranch(work, payload)
             return
         }
@@ -2380,6 +2717,8 @@ class SessionController(
         }
         incidentDetail = null
         launchMode = LaunchMode.RESUME
+        nativePlayAllowed = true
+        releaseWriteHold(work.view)
         setCaptureSuppressed(false)
         restoreInProgress = false
         preparedPayload = null
@@ -2387,6 +2726,7 @@ class SessionController(
         openStep = OpenStep.DECIDE
         documentGate.phase = DocumentPhase.GAME
         documentGate.payload = null
+        _diagnostic.value = _diagnostic.value?.copy(runtimeVerified = true)
         transitionTo(SessionState.Playing, work.gameId)
         explicitRestore = false
         ambiguousLive = false
@@ -2583,10 +2923,15 @@ class SessionController(
             return
         }
         openStep = OpenStep.LOAD_GAME
+        val hold = shouldHoldEtherealWrites()
+        if (hold) nativePlayAllowed = false
+        documentGate.edit { it.copy(holdWrites = hold) }
         documentGate.phase = DocumentPhase.GAME
         documentGate.payload = null
         gameDocumentLoads += 1
         _loadToken.value = _loadToken.value + 1
+        noteLaunch("game-document", "holdWrites=$hold intended=${intendedSha()}")
+        scope.launch { noteStorageFingerprint("game-document") }
         recordDiagnostic(DiagnosticSeverity.INFO, "navigation", "Loading the game document.")
         loadTimeline.append(
             loadToken = _loadToken.value,
@@ -2845,6 +3190,12 @@ class SessionController(
         }
         launchMode = LaunchMode.SAFE
         setCaptureSuppressed(true)
+        if (chosenPayload.isNullOrBlank()) {
+            chosenPayload = instanceDao.get(gameId)?.snapshotPayload
+        }
+        val hold = activeAdapter is EtherealFarmAdapter
+        if (hold) nativePlayAllowed = false
+        documentGate.edit { it.copy(holdWrites = hold) }
         openStep = OpenStep.LOAD_GAME
         documentGate.phase = DocumentPhase.GAME
         documentGate.payload = null
@@ -3557,6 +3908,11 @@ class SessionController(
             _sessionError.value = error
             return CaptureAttempt.Failed(error)
         }
+        if (requiresRuntimeProof(adapter, chosenPayload) && !nativePlayAllowed) {
+            return CaptureAttempt.Deferred(
+                "Capture deferred: the running game was not verified. Last good snapshot was kept.",
+            )
+        }
         captureRunning = true
         try {
             transitionTo(SessionState.Capturing, gameId)
@@ -3685,6 +4041,10 @@ class SessionController(
             }
             Log.d(TAG, "capture succeeded ($reason) bytes=${payload.length}")
             captureCompletedThisProcess = true
+            if (!notedFirstCapture) {
+                notedFirstCapture = true
+                noteStorageFingerprint("first-capture")
+            }
             val conclusive = commit.classification == ProgressionClass.EQUAL ||
                 commit.classification == ProgressionClass.ADVANCED ||
                 commit.classification == ProgressionClass.RESET_APPROVED
@@ -3742,6 +4102,8 @@ class SessionController(
         readinessWatch = null
         navigationWatch?.cancel()
         navigationWatch = null
+        runtimeWatch?.cancel()
+        runtimeWatch = null
     }
 
     private suspend fun transitionTo(target: SessionState, gameId: String?) {
@@ -4206,6 +4568,10 @@ class SessionController(
             }
             val gameId = _activeGameId.value ?: return@withLock null
             val adapter = activeAdapter ?: return@withLock null
+            if (unverifiedRuntime()) {
+                refuseLive("The running game was not verified, so it was not saved. Hub's copy was kept.")
+                return@withLock null
+            }
             if (!forceSaveAllowed(_state.value)) return@withLock null
             val view = webView
             if (view == null && _state.value !is SessionState.Playing && _state.value !is SessionState.Background) {
@@ -4255,6 +4621,10 @@ class SessionController(
             }
             val gameId = _activeGameId.value ?: return@withLock null
             val adapter = activeAdapter ?: return@withLock null
+            if (unverifiedRuntime()) {
+                refuseLive("The running game was not verified, so it was not saved. Hub's copy was kept.")
+                return@withLock null
+            }
             if (!forceSaveAllowed(_state.value)) return@withLock null
             gameId to adapter
         } ?: return
@@ -4459,8 +4829,10 @@ class SessionController(
                 mutex.withLock {
                     if (_activeGameId.value != gameId) return@withLock
                     if (_state.value !is SessionState.Opening) return@withLock
-                    if (ready && gameDocumentLoaded()) {
+                    if (ready && gameDocumentLoaded() && mayEnterPlaying()) {
                         transitionTo(SessionState.Playing, gameId)
+                    } else if (!mayEnterPlaying()) {
+                        Unit
                     } else {
                         if (openStep == OpenStep.LOAD_GAME) openStep = OpenStep.DECIDE
                         beginGameLoadLocked()

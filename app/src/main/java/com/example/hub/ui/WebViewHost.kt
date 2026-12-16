@@ -179,7 +179,8 @@ fun WebViewHost(
                             if (isSharkUrl(url)) {
                                 view.evaluateJavascript(sharkDocumentStartScript(), null)
                             } else if (isEtherealUrl(url)) {
-                                view.evaluateJavascript(EtherealFarmAdapter.JS_BOOT_OBSERVER, null)
+                                val hold = documentGate.current().holdWrites
+                                view.evaluateJavascript(EtherealFarmAdapter.bootScript(hold), null)
                             }
                         }
 
@@ -376,8 +377,9 @@ private fun navigate(
         if (!slot.documentStartInstalled) {
             slot.documentStartInstalled = installSharkDocumentStart(webView, gameUrl)
         }
-    } else if (isEtherealUrl(gameUrl) && !slot.documentStartInstalled) {
-        slot.documentStartInstalled = installEtherealDocumentStart(webView, gameUrl)
+    } else if (isEtherealUrl(gameUrl)) {
+        slot.etherealScript?.let { handler -> runCatching { handler.remove() } }
+        slot.etherealScript = installEtherealDocumentStart(webView, gameUrl, spec.holdWrites)
     }
     slot.layoutAppliedForUrl = null
     slot.appliedPageZoom = -1
@@ -507,15 +509,18 @@ private fun originRules(url: String?): Set<String> {
     return setOf("${match.groupValues[1]}://${match.groupValues[2]}")
 }
 
-internal fun installEtherealDocumentStart(webView: WebView, url: String?): Boolean {
-    if (!isEtherealUrl(url) || url.isNullOrBlank()) return false
-    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return false
-    val match = Regex("^(https?)://([^/]+)").find(url) ?: return false
+internal fun installEtherealDocumentStart(
+    webView: WebView,
+    url: String?,
+    holdWrites: Boolean,
+): ScriptHandler? {
+    if (!isEtherealUrl(url) || url.isNullOrBlank()) return null
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return null
+    val match = Regex("^(https?)://([^/]+)").find(url) ?: return null
     val rules = setOf("${match.groupValues[1]}://${match.groupValues[2]}")
     return runCatching {
-        WebViewCompat.addDocumentStartJavaScript(webView, EtherealFarmAdapter.JS_BOOT_OBSERVER, rules)
-        true
-    }.getOrDefault(false)
+        WebViewCompat.addDocumentStartJavaScript(webView, EtherealFarmAdapter.bootScript(holdWrites), rules)
+    }.getOrNull()
 }
 
 /** Wide viewport stays on so a device-width meta can track both fold postures. */
@@ -949,6 +954,7 @@ private class Slot(
     var instanceId: Int = 0,
     var onTrace: ((String) -> Unit)? = null,
     var navigationScript: ScriptHandler? = null,
+    var etherealScript: ScriptHandler? = null,
     val claims: ArrayDeque<NavClaim> = ArrayDeque(),
 )
 

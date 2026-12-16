@@ -326,6 +326,7 @@ fun PlaySurface(
                             onRecover = { controller.confirmRecover() },
                             onClose = { exitSession() },
                             onExport = { shareReport(context, controller.diagnosticReport()) },
+                            onExportCheckpoint = { controller.requestCheckpointExport() },
                             onKeepWebView = { controller.keepWebViewSave() },
                             onRequestForceSave = { controller.requestForceSavePrompt() },
                             onOpenVault = {

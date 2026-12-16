@@ -57,10 +57,12 @@ object NavigationWatch {
             "obs.rejections.push(clip(e&&e.reason));" +
             "});" +
             "function watch(node){" +
-            "if(!node||!node.tagName||String(node.tagName).toLowerCase()!=='script')return;" +
+            "if(!node||!node.tagName)return;" +
+            "var tag=String(node.tagName).toLowerCase();" +
+            "if(tag!=='script'&&tag!=='link')return;" +
             "var src='';" +
-            "try{src=String(node.src||'inline').slice(0,160);}catch(e){}" +
-            "var row={src:src,outcome:'seen'};" +
+            "try{src=String(node.src||node.href||'inline').slice(0,160);}catch(e){}" +
+            "var row={src:src,tag:tag,type:String(node.type||''),async:!!node.async,defer:!!node.defer,outcome:'seen'};" +
             "obs.scripts.push(row);" +
             "if(obs.scripts.length>8)obs.scripts.shift();" +
             "node.addEventListener('load',function(){row.outcome='load';});" +
@@ -130,10 +132,13 @@ object NavigationWatch {
             " var item=list[k];" +
             " var name=String(item.name||'');" +
             " var kind=String(item.initiatorType||'');" +
-            " if (kind!=='script' && name.indexOf('.js')<0) continue;" +
-            " resources.push({name:name.slice(0,160),start:Math.round(item.startTime||0)," +
+            " var blocking=kind==='script'||kind==='link'||kind==='css'||name.indexOf('.js')>=0||name.indexOf('.css')>=0;" +
+            " if (!blocking) continue;" +
+            " resources.push({name:name.slice(0,160),kind:kind,start:Math.round(item.startTime||0)," +
+            " responseStart:Math.round(item.responseStart||0),responseEnd:Math.round(item.responseEnd||0)," +
             " duration:Math.round(item.duration||0),transfer:item.transferSize||0," +
-            " decoded:item.decodedBodySize||0,status:item.responseStatus||0});" +
+            " encoded:item.encodedBodySize||0,decoded:item.decodedBodySize||0,status:item.responseStatus||0," +
+            " delivery:String(item.deliveryType||'')});" +
             " }" +
             " } catch (e) {}" +
             " return JSON.stringify({marker:marker,href:href,title:title,ready:ready,computing:computing," +
@@ -300,6 +305,14 @@ object NavigationWatch {
                 val row = scripts.optJSONObject(index) ?: continue
                 if (isNotEmpty()) append(',')
                 append(row.optString("outcome"))
+                val mode = when {
+                    row.optBoolean("async") -> "async"
+                    row.optBoolean("defer") -> "defer"
+                    row.optString("tag") == "link" -> "sheet"
+                    else -> "blocking"
+                }
+                append(':')
+                append(mode)
             }
         }.ifEmpty { "none" }
     }
@@ -310,13 +323,32 @@ object NavigationWatch {
             for (index in 0 until resources.length()) {
                 val row = resources.optJSONObject(index) ?: continue
                 if (isNotEmpty()) append(';')
-                val name = row.optString("name").substringAfterLast('/').take(40)
+                val name = row.optString("name").substringAfterLast('/').take(48)
                 append(name)
-                append('@')
+                append(" kind=")
+                append(row.optString("kind").ifBlank { "script" })
+                append(" status=")
+                append(row.optInt("status"))
+                append(" start=")
+                append(row.optInt("start"))
+                append(" responseStart=")
+                append(row.optInt("responseStart"))
+                append(" responseEnd=")
+                append(row.optInt("responseEnd"))
+                append(" duration=")
                 append(row.optInt("duration"))
-                append("ms/")
+                append(" transfer=")
                 append(row.optInt("transfer"))
+                append(" encoded=")
+                append(row.optInt("encoded"))
+                append(" decoded=")
+                append(row.optInt("decoded"))
+                val delivery = row.optString("delivery")
+                if (delivery.isNotBlank()) {
+                    append(" delivery=")
+                    append(delivery)
+                }
             }
-        }.take(180)
+        }.take(700)
     }
 }

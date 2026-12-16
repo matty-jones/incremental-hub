@@ -130,6 +130,7 @@ data class NavigationSpec(
     val gameUrl: String = "",
     val storageKey: String = "",
     val payload: String? = null,
+    val holdWrites: Boolean = false,
 ) {
     val phase: DocumentPhase get() = document.toPhase()
 
@@ -169,6 +170,7 @@ class DocumentGate {
                     document = kind,
                     syntheticUrl = syntheticFor(current.gameUrl, kind, nextId),
                     payload = if (kind == DocumentKind.BOOTSTRAP_PEEK || kind == DocumentKind.GAME) null else current.payload,
+                    holdWrites = if (kind == DocumentKind.GAME) current.holdWrites else false,
                 )
             }
         }

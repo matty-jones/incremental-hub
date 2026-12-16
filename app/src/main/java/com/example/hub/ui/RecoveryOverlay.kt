@@ -68,6 +68,7 @@ fun RecoveryOverlay(
     onRecover: () -> Unit = {},
     onClose: () -> Unit,
     onExport: () -> Unit = {},
+    onExportCheckpoint: () -> Unit = {},
     onKeepWebView: () -> Unit = {},
     onRequestForceSave: () -> Unit = {},
     onOpenVault: () -> Unit = {},
@@ -95,7 +96,7 @@ fun RecoveryOverlay(
         }
     }
     val canKeepGame = diagnostic?.let {
-        it.liveBytes > 0 && it.comparison != SaveComparison.LIVE_MISSING
+        it.liveBytes > 0 && it.comparison != SaveComparison.LIVE_MISSING && it.runtimeVerified
     } == true
     OverlaySheet(
         onDismiss = onClose,
@@ -355,6 +356,13 @@ fun RecoveryOverlay(
                     .testTag("recovery-vault"),
             ) {
                 Text("Vault")
+            }
+            HubOutlinedButton(
+                onClick = onExportCheckpoint,
+                enabled = diagnostic?.checkpointSequence != null,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Export Hub's copy")
             }
             HubOutlinedButton(
                 onClick = onExport,
