@@ -8,14 +8,13 @@ import com.example.hub.games.EnvelopeDecode
 import com.example.hub.games.EtherealFarmAdapter
 import com.example.hub.games.EtherealFarmProgress
 import com.example.hub.games.EtherealFarmSave
-import com.example.hub.games.PayloadDigest
 import com.example.hub.games.RuntimeVerdict
 import com.example.hub.games.SaveEnvelope
 import com.example.hub.games.StorageSlot
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,35 +23,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Versioned stand-in for Ethereal Farm's two-branch `loadFromLocalStorage`.
- * The failure branch leaves the primary key in place and replaces the live
- * state. Hub's production verdict has to reject that page.
+ * Failed native load evidence on a local page. A functioning document with the
+ * checkpoint still in storage is accepted without reading minified counters.
  */
 @RunWith(AndroidJUnit4::class)
 class EtherealFarmLoadIntegrityTest {
     @Test
-    fun loadedMemoryIsAcceptedAndAFreshImageWithTheSamePrimaryIsRejected() {
+    fun storedCheckpointIsAcceptedAndAFailedLoadKeepsThePrimary() {
         val adapter = EtherealFarmAdapter()
         val primary = header(EtherealFarmProgress.ticksCode("500".toBigInteger()), 'A')
         val intended = SaveEnvelope.encode(
-            listOf(
-                StorageSlot(EtherealFarmSave.PRIMARY, primary),
-                StorageSlot(
-                    EtherealFarmProgress.KEY,
-                    JSONObject()
-                        .put("v", 2)
-                        .put("sha256", PayloadDigest.sha256(primary))
-                        .put("start", "1700000000")
-                        .put("ticks", "500")
-                        .put("runtime", "100")
-                        .put("tree", "2")
-                        .put("tree2", "0")
-                        .put("planted", "3")
-                        .put("resets", "0")
-                        .put("paused", false)
-                        .toString(),
-                ),
-            ),
+            listOf(StorageSlot(EtherealFarmSave.PRIMARY, primary)),
         )
         ActivityScenario.launch(WebViewProbeActivity::class.java).use { scenario ->
             val webRef = AtomicReference<WebView>()
@@ -68,17 +49,22 @@ class EtherealFarmLoadIntegrityTest {
                 web.loadDataWithBaseURL(ORIGIN, page(primary), "text/html", "utf-8", null)
             }
             val web = webRef.get()
-            assertTrue(waitFor(web, "typeof window.SN === 'function' && window.E && window.E.Pk === 500"))
-            val accepted = runBlocking { adapter.confirmNativeLoad(web, intended) }
+            eval(web, EtherealFarmAdapter.JS_BOOT_OBSERVER)
+            assertTrue(waitFor(web, "document.getElementById('settings_button') !== null"))
+            val accepted = runBlocking {
+                withContext(Dispatchers.Main) { adapter.confirmNativeLoad(web, intended) }
+            }
             assertEquals(RuntimeVerdict.ACCEPTED, accepted)
-            assertEquals("sidecar-SAME", adapter.lastRuntimeDecision?.reason)
 
-            eval(web, "window.__failLoad = true; window.__loadFromLocalStorage(function(){}, function(){}); true")
+            eval(web, "window.__failLoad = true; window.__showFailure(); true")
+            assertTrue(waitFor(web, "document.body && document.body.innerText.indexOf('Loading failed') >= 0"))
             val after = eval(web, "localStorage.getItem('ef_state')")
             assertEquals(primary, unwrap(after))
-            val rejected = runBlocking { adapter.confirmNativeLoad(web, intended) }
-            assertEquals(RuntimeVerdict.REJECTED, rejected)
-            assertFalse(adapter.lastRuntimeDecision?.reason.orEmpty().contains("corrupt"))
+            val evidence = eval(web, EtherealFarmAdapter.JS_LOAD_EVIDENCE)
+            val rejected = runBlocking {
+                withContext(Dispatchers.Main) { adapter.confirmNativeLoad(web, intended) }
+            }
+            assertEquals(evidence, RuntimeVerdict.REJECTED, rejected)
             val still = (SaveEnvelope.decode(intended, adapter.envelopePolicy()) as EnvelopeDecode.Ok)
                 .bundle.slot(EtherealFarmSave.PRIMARY)!!.value
             assertEquals(primary, still)
@@ -130,30 +116,18 @@ class EtherealFarmLoadIntegrityTest {
     }
 
     private fun page(primary: String): String = """
-        <!DOCTYPE html><html><head><title>Ethereal Farm v0.18.5</title></head><body>
+        <!DOCTYPE html><html><head><title>Ethereal Farm v0.18.5b</title></head><body>
+        <button id="settings_button" style="width:25px;height:25px">s</button>
+        <div role="cell" style="width:32px;height:32px">tile</div>
         <script>
         window.localstorageNameHTML = 'ef_state';
-        window.E = {Vc:1700000000, Pk:500, Af:100, D:2, W:0, ci:3, sa:0, paused:false};
-        window.m = {Cg:function(){}, getTime:function(){ return 0; }};
-        window.FY = true; window.EY = 0; window.hm = 0; window.mm = 0; window.nm = 0;
         localStorage.setItem('ef_state', '$primary');
-        function DN(state, callback) { callback(localStorage.getItem('ef_state')); }
-        ${EtherealFarmAdapter.BUNDLE_SAVE}
-        window.__failLoad = false;
-        window.__loadFromLocalStorage = function(onSuccess, onFailure) {
-          var saved = localStorage.getItem('ef_state');
-          if (window.__failLoad) {
-            window.E = {Vc:1700001000, Pk:0, Af:0, D:0, W:0, ci:0, sa:0, paused:false};
-            var dialog = document.createElement('div');
-            dialog.textContent = 'Loading failed. Copy the saves in the dialog for recovery.';
-            dialog.style.width = '240px';
-            dialog.style.height = '48px';
-            document.body.appendChild(dialog);
-            onFailure();
-            return;
-          }
-          window.E = {Vc:1700000000, Pk:500, Af:100, D:2, W:0, ci:3, sa:0, paused:false};
-          onSuccess(saved);
+        window.__showFailure = function() {
+          var dialog = document.createElement('div');
+          dialog.textContent = 'Loading failed. Copy the saves in the dialog for recovery.';
+          dialog.style.width = '240px';
+          dialog.style.height = '48px';
+          document.body.appendChild(dialog);
         };
         </script></body></html>
     """.trimIndent()

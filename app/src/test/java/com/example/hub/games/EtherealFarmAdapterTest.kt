@@ -27,29 +27,34 @@ class EtherealFarmAdapterTest {
         val result = GameDefinitionValidator().validate(definition.readText())
         assertTrue(result.errors.joinToString(), result.valid)
         assertEquals("ethereal-farm-adapter", adapter.adapterId)
-        assertEquals("1.2.0", adapter.adapterVersion)
+        assertEquals("1.3.0", adapter.adapterVersion)
         assertTrue(adapter.usesSaveEnvelope)
         assertEquals(EtherealFarmSave.PRIMARY, adapter.storageKey)
         assertNull(adapter.qualificationFixture)
-        assertTrue(definition.readText().contains("525445"))
-        assertTrue(definition.readText().contains("05a2d00e"))
+        assertTrue(definition.readText().contains("lodev.org/etherealfarm"))
         assertTrue(definition.readText().contains("180000"))
+        assertFalse(definition.readText().contains("Saves newer than that are rejected"))
         assertFalse(definition.readText().contains("state_soft"))
     }
 
     @Test
-    fun headerCeilingRejectsANewerOrOlderOrBrokenSave() {
-        val current = modern(EtherealFarmSave.MAX_VERSION, 0)
+    fun headerRecognisesStructureAndKeepsANewerSaveOpaque() {
+        val current = modern(EtherealFarmSave.LAST_OBSERVED_VERSION, 0)
         assertTrue(current.startsWith("EFCASFA"))
         assertEquals(525445, EtherealFarmSave.header(current)?.version)
         assertEquals(0, EtherealFarmSave.header(current)?.ticksCode)
         assertTrue(EtherealFarmSave.acceptable(current))
         assertTrue(EtherealFarmSave.fresh(current))
-        val progressed = modern(EtherealFarmSave.MAX_VERSION, 1)
+        val progressed = modern(EtherealFarmSave.LAST_OBSERVED_VERSION, 1)
         assertEquals(1, EtherealFarmSave.header(progressed)?.ticksCode)
         assertFalse(EtherealFarmSave.fresh(progressed))
-        assertFalse(EtherealFarmSave.acceptable(modern(525446, 1)))
-        assertTrue(modern(525446, 1).startsWith("EFCASG"))
+        val newer = modern(525446, 1)
+        assertTrue(newer.startsWith("EFCASG"))
+        assertTrue(EtherealFarmSave.acceptable(newer))
+        assertEquals(525446, EtherealFarmSave.header(newer)?.version)
+        assertTrue(EtherealFarmSave.header(newer)!!.newerThanObserved)
+        assertEquals(SaveStanding.UNORDERABLE, adapter.summarize(envelope(newer)).standing)
+        assertTrue(adapter.chooseStored(listOf(envelope(newer))) == envelope(newer))
         assertFalse(EtherealFarmSave.acceptable(legacyTooOld()))
         assertTrue(EtherealFarmSave.acceptable(legacyJustNewEnough()))
         assertEquals(4104, EtherealFarmSave.header(legacyJustNewEnough())?.version)
@@ -57,6 +62,9 @@ class EtherealFarmAdapterTest {
         assertFalse(EtherealFarmSave.acceptable("ZZ" + "A".repeat(30)))
         assertFalse(EtherealFarmSave.acceptable(current.dropLast(1) + "*"))
         assertFalse(EtherealFarmSave.acceptable("A".repeat(10_000_001)))
+        assertTrue(EtherealFarmSave.titleLooksLikeGame("Ethereal Farm v0.18.5b"))
+        assertTrue(EtherealFarmSave.titleLooksLikeGame("Ethereal Farm v0.18.5"))
+        assertTrue(EtherealFarmSave.titleLooksLikeGame("Ethereal Farm - Incremental Game"))
     }
 
     @Test
@@ -123,18 +131,20 @@ class EtherealFarmAdapterTest {
         assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("localstorageNameHTML"))
         assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("a&&a(b)"))
         assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("86400"))
-        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains(".done="))
-        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains(".Kp="))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("settings_save"))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("settings_button"))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains(".click("))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("settings_export"))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("g_numautosaves"))
         assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("simulateOffline"))
+        assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("isGuard"))
         assertFalse(EtherealFarmAdapter.JS_BOOT_OBSERVER.contains("prototype.getItem"))
-        assertTrue(EtherealFarmAdapter.JS_READY.contains(EtherealFarmSave.TITLE))
+        assertFalse(EtherealFarmAdapter.JS_BOOT_OBSERVER.contains("Proxy"))
+        assertFalse(EtherealFarmAdapter.JS_READY.contains("v0.18.5"))
+        assertTrue(EtherealFarmAdapter.JS_READY.contains(EtherealFarmSave.TITLE_PREFIX))
         assertTrue(EtherealFarmAdapter.JS_READY.contains("settings_button"))
         assertTrue(EtherealFarmAdapter.JS_READY.contains("role=\"cell\""))
+        assertTrue(EtherealFarmAdapter.JS_READY.contains("Computing"))
     }
 
     @Test
@@ -217,222 +227,100 @@ class EtherealFarmAdapterTest {
     }
 
     @Test
-    fun nativeLoadRejectsAnEmptyOrFreshStartAndAcceptsTheCheckpoint() {
+    fun nativeLoadRejectsPositiveFailureAndAcceptsAnUnmeasuredCheckpoint() {
         val intended = measured(ticks = "500", runtime = "100")
         val primary = SaveEnvelope.decode(intended, adapter.envelopePolicy()).let { decoded ->
             (decoded as EnvelopeDecode.Ok).bundle.slot(EtherealFarmSave.PRIMARY)!!.value
         }
         assertEquals(
             RuntimeVerdict.REJECTED,
-            EtherealFarmProgress.nativeLoad(intended, bootSeen = true, hadPrimary = false, bootPrimary = null, currentPrimary = null),
-        )
-        assertEquals(
-            RuntimeVerdict.DEFERRED,
-            EtherealFarmProgress.nativeLoad(intended, bootSeen = true, hadPrimary = true, bootPrimary = primary, currentPrimary = null),
-        )
-        val freshPrimary = SaveEnvelope.decode(
-            measured(ticks = "0", runtime = "0", start = "1700001000", tree = "0", tree2 = "0", planted = "0", resets = "0"),
-            adapter.envelopePolicy(),
-        ).let { (it as EnvelopeDecode.Ok).bundle.slot(EtherealFarmSave.PRIMARY)!!.value }
-        assertEquals(
-            RuntimeVerdict.REJECTED,
-            EtherealFarmProgress.nativeLoad(intended, bootSeen = false, hadPrimary = null, bootPrimary = null, currentPrimary = freshPrimary),
-        )
-        assertEquals(
-            RuntimeVerdict.DEFERRED,
-            EtherealFarmProgress.nativeLoad(intended, bootSeen = false, hadPrimary = null, bootPrimary = null, currentPrimary = null),
+            EtherealFarmProgress.nativeLoad(
+                intended,
+                bootSeen = true,
+                hadPrimary = false,
+                currentPrimary = null,
+                loadingFailed = false,
+            ).verdict,
         )
         assertEquals(
             RuntimeVerdict.ACCEPTED,
-            EtherealFarmProgress.nativeLoad(null, bootSeen = true, hadPrimary = false, bootPrimary = null, currentPrimary = null),
+            EtherealFarmProgress.nativeLoad(
+                intended,
+                bootSeen = true,
+                hadPrimary = true,
+                currentPrimary = primary,
+                loadingFailed = false,
+            ).verdict,
+        )
+        val freshPrimary = modern(525445, 0)
+        assertEquals(
+            RuntimeVerdict.REJECTED,
+            EtherealFarmProgress.nativeLoad(
+                intended,
+                bootSeen = false,
+                hadPrimary = null,
+                currentPrimary = freshPrimary,
+                loadingFailed = false,
+            ).verdict,
+        )
+        assertEquals(
+            RuntimeVerdict.REJECTED,
+            EtherealFarmProgress.nativeLoad(
+                intended,
+                bootSeen = true,
+                hadPrimary = true,
+                currentPrimary = primary,
+                loadingFailed = true,
+            ).verdict,
+        )
+        assertEquals(
+            RuntimeVerdict.REJECTED,
+            EtherealFarmProgress.nativeLoad(
+                intended,
+                bootSeen = false,
+                hadPrimary = null,
+                currentPrimary = null,
+                loadingFailed = false,
+            ).verdict,
+        )
+        assertEquals(
+            RuntimeVerdict.ACCEPTED,
+            EtherealFarmProgress.nativeLoad(
+                null,
+                bootSeen = true,
+                hadPrimary = false,
+                currentPrimary = null,
+                loadingFailed = false,
+            ).verdict,
+        )
+        val headerOnly = envelope(modern(525445, 4, 'E'), progress = null)
+        assertEquals(
+            RuntimeVerdict.ACCEPTED,
+            EtherealFarmProgress.nativeLoad(
+                headerOnly,
+                bootSeen = true,
+                hadPrimary = true,
+                currentPrimary = modern(525445, 4, 'E'),
+                loadingFailed = false,
+            ).verdict,
         )
     }
 
     @Test
-    fun runtimeVerdictRequiresMemoryAndDoesNotTreatAMissingSidecarAsCorrupt() {
-        val intended = measured(ticks = "500", runtime = "100")
-        val primary = (SaveEnvelope.decode(intended, adapter.envelopePolicy()) as EnvelopeDecode.Ok)
-            .bundle.slot(EtherealFarmSave.PRIMARY)!!.value!!
-        val same = runtimeMemory("1700000000", "500", "100")
-        val matched = EtherealFarmProgress.verifyRuntime(intended, runtimeObservation(same, PayloadDigest.sha256(primary)))
-        assertEquals(RuntimeVerdict.ACCEPTED, matched.verdict)
-        assertEquals("sidecar-SAME", matched.reason)
-
-        val ahead = EtherealFarmProgress.verifyRuntime(
-            intended,
-            runtimeObservation(runtimeMemory("1700000000", "800", "120"), PayloadDigest.sha256(primary)),
-        )
-        assertEquals(RuntimeVerdict.ACCEPTED, ahead.verdict)
-        assertEquals("sidecar-AHEAD", ahead.reason)
-
-        val fresh = EtherealFarmProgress.verifyRuntime(
-            intended,
-            runtimeObservation(
-                runtimeMemory("1700001000", "0", "0", tree = "0", planted = "0"),
-                PayloadDigest.sha256(primary),
-                recovery = true,
-            ),
-        )
-        assertEquals(RuntimeVerdict.REJECTED, fresh.verdict)
-        assertFalse(fresh.reason.contains("corrupt"))
-
-        val otherGame = EtherealFarmProgress.verifyRuntime(
-            intended,
-            runtimeObservation(runtimeMemory("1700001001", "500", "100"), PayloadDigest.sha256(primary)),
-        )
-        assertEquals(RuntimeVerdict.REJECTED, otherGame.verdict)
-        assertEquals("sidecar-DIFFERENT", otherGame.reason)
-
-        val computing = EtherealFarmProgress.verifyRuntime(
-            intended,
-            runtimeObservation(same, PayloadDigest.sha256(primary), computing = true),
-        )
-        assertEquals(RuntimeVerdict.DEFERRED, computing.verdict)
-        assertEquals("computing", computing.reason)
-
-        val missing = EtherealFarmProgress.verifyRuntime(
-            intended,
-            runtimeObservation(same, PayloadDigest.sha256(primary), stateFound = false),
-        )
-        assertEquals(RuntimeVerdict.DEFERRED, missing.verdict)
-
-        val headerPrimary = modern(525445, 4, 'E')
-        val headerOnly = envelope(headerPrimary, progress = null)
-        val legacyMemory = runtimeMemory("1", EtherealFarmProgress.ticksForCode(4).toString(), "1", tree = "1", planted = "1")
-        val legacy = EtherealFarmProgress.verifyRuntime(
-            headerOnly,
-            runtimeObservation(legacyMemory, PayloadDigest.sha256(headerPrimary)),
-        )
-        assertEquals(RuntimeVerdict.ACCEPTED, legacy.verdict)
-        assertEquals("legacy", legacy.reason)
-        assertFalse(legacy.reason.contains("corrupt"))
-
-        val versionOne = envelope(
-            headerPrimary,
-            org.json.JSONObject().put("v", 1).put("start", "1").put("ticks", "1500").put("runtime", "1").toString(),
-        )
-        val versionOneDecision = EtherealFarmProgress.verifyRuntime(
-            versionOne,
-            runtimeObservation(legacyMemory, PayloadDigest.sha256(headerPrimary)),
-        )
-        assertEquals(RuntimeVerdict.ACCEPTED, versionOneDecision.verdict)
-        assertFalse(versionOneDecision.reason.contains("corrupt"))
-
-        val decodedSame = EtherealFarmProgress.verifyRuntime(
-            headerOnly,
-            runtimeObservation(legacyMemory, PayloadDigest.sha256(headerPrimary), decoded = legacyMemory, decoderCount = 1),
-        )
-        assertEquals(RuntimeVerdict.ACCEPTED, decodedSame.verdict)
-        assertEquals("decoded-SAME", decodedSame.reason)
-
-        val decodedOther = EtherealFarmProgress.verifyRuntime(
-            headerOnly,
-            runtimeObservation(
-                legacyMemory,
-                PayloadDigest.sha256(headerPrimary),
-                decoded = runtimeMemory("9", "1", "1", tree = "1", planted = "1"),
-                decoderCount = 1,
-            ),
-        )
-        assertEquals(RuntimeVerdict.REJECTED, decodedOther.verdict)
-        assertTrue(decodedOther.reason.startsWith("decoded-"))
-
-        val freshLegacy = EtherealFarmProgress.verifyRuntime(
-            headerOnly,
-            runtimeObservation(
-                runtimeMemory("1", "0", "0", tree = "0", planted = "0"),
-                PayloadDigest.sha256(headerPrimary),
-            ),
-        )
-        assertEquals(RuntimeVerdict.REJECTED, freshLegacy.verdict)
-        assertEquals("fresh-memory", freshLegacy.reason)
-
-        val started = EtherealFarmProgress.verifyRuntime(null, runtimeObservation(same, null))
-        assertEquals(RuntimeVerdict.ACCEPTED, started.verdict)
-        assertEquals("fresh-game", started.reason)
-    }
-
-    @Test
-    fun runtimeProbeReadsMemoryAndTheWriteHoldDoesNotSave() {
-        val probe = EtherealFarmAdapter.jsRuntimeProbe("EF")
-        assertFalse(probe.contains("saveNow"))
-        assertFalse(probe.contains("saveFn("))
-        assertTrue(probe.contains(EtherealFarmAdapter.BUNDLE_DECODE))
-        assertTrue(probe.contains("Loading failed"))
-        val held = EtherealFarmAdapter.bootScript(holdWrites = true)
-        assertTrue(held.contains("__hubEfHold"))
-        assertFalse(held.contains("saveNow"))
+    fun bootObserverDoesNotHoldWritesAndCaptureDoesNotTouchTheMenu() {
         val open = EtherealFarmAdapter.JS_BOOT_OBSERVER
         assertTrue(open.contains("__hubEfBoot"))
         assertFalse(open.contains("prototype.getItem"))
-    }
-
-    @Test
-    fun captureWaitsForASafeMeasuredSaveAndDoesNotTouchTheMenu() {
-        assertNull(
-            EtherealFarmProgress.captureBlock(
-                computing = false,
-                dialogListKnown = true,
-                dialogUnsafe = false,
-                saveFunctions = 1,
-                manual = false,
-                predicateCount = 1,
-                predicateValue = true,
-                predicateThrew = false,
-                measured = true,
+        assertFalse(open.contains("__hubEfHold"))
+        assertTrue(EtherealFarmAdapter.JS_LOAD_EVIDENCE.contains("Loading failed"))
+        assertFalse(EtherealFarmAdapter.JS_LOAD_EVIDENCE.contains("saveFn("))
+        assertTrue(
+            EtherealFarmAdapter.etherealSaveSource(
+                "function TN(a){EN(F,function(b){m.Cg(b,hm);if(!GY){var d=m.getTime();if(d>FY+86400){var e=Math.floor(d/86400)%2;e==0&&m.Cg(b,mm);e==1&&m.Cg(b,nm);FY=d}}a&&a(b)})}",
             ),
         )
-        assertNull(
-            EtherealFarmProgress.captureBlock(false, true, false, 1, true, 0, false, false, true),
-        )
-        assertEquals(
-            "computing",
-            EtherealFarmProgress.captureBlock(true, true, false, 1, false, 1, true, false, true),
-        )
-        assertEquals(
-            "dialog",
-            EtherealFarmProgress.captureBlock(false, true, true, 1, false, 1, true, false, true),
-        )
-        assertEquals(
-            "dialog",
-            EtherealFarmProgress.captureBlock(false, false, false, 1, false, 1, true, false, true),
-        )
-        assertEquals(
-            "protected",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 1, false, false, true),
-        )
-        assertEquals(
-            "predicate-missing",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 0, null, false, true),
-        )
-        assertEquals(
-            "predicate-ambiguous",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 2, null, false, true),
-        )
-        assertEquals(
-            "predicate-error",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 1, null, true, true),
-        )
-        assertEquals(
-            "nosave",
-            EtherealFarmProgress.captureBlock(false, true, false, 0, false, 1, true, false, true),
-        )
-        assertEquals(
-            "unmeasured",
-            EtherealFarmProgress.captureBlock(false, true, false, 1, false, 1, true, false, false),
-        )
-        assertTrue(EtherealFarmAdapter.etherealSaveSource(EtherealFarmAdapter.BUNDLE_SAVE))
-        assertTrue(EtherealFarmAdapter.etherealGuardSource(EtherealFarmAdapter.BUNDLE_GUARD))
-        assertFalse(
-            EtherealFarmAdapter.etherealGuardSource(
-                "function MT(a){return a?Oz(a,io)>0?6:Oz(a,Ao)>0?5:Oz(a,Ap)>0||Oz(a,Iq)>0?4:0:7}",
-            ),
-        )
-        assertEquals(64, EtherealFarmAdapter.BUNDLE_SHA256.length)
-        assertTrue(EtherealFarmAdapter.JS_BOOT_OBSERVER.contains("__hubEfBoot"))
-        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("isGuard"))
-        assertTrue(EtherealFarmAdapter.jsCapture(manual = true).contains("var manual = true"))
-        assertFalse(EtherealFarmAdapter.jsCapture(manual = true).contains("settings_save"))
+        assertFalse(EtherealFarmAdapter.JS_CAPTURE.contains("settings_save"))
+        assertTrue(EtherealFarmAdapter.JS_CAPTURE.contains("persistedOnly"))
     }
 
     @Test
@@ -494,42 +382,6 @@ class EtherealFarmAdapterTest {
             StorageSlot(EtherealFarmSave.DAILY2, null),
             StorageSlot(EtherealFarmProgress.KEY, progress),
         ),
-    )
-
-    private fun runtimeMemory(
-        start: String,
-        ticks: String,
-        runtime: String,
-        tree: String = "2",
-        planted: String = "3",
-    ): EtherealFarmProgress.RuntimeMemory = EtherealFarmProgress.RuntimeMemory(
-        start = start.toBigDecimal(),
-        ticks = ticks.toBigInteger(),
-        runtime = runtime.toBigDecimal(),
-        tree = tree.toBigDecimal(),
-        tree2 = "0".toBigDecimal(),
-        planted = planted.toBigDecimal(),
-        resets = "0".toBigDecimal(),
-        paused = false,
-    )
-
-    private fun runtimeObservation(
-        memory: EtherealFarmProgress.RuntimeMemory,
-        primarySha: String?,
-        decoded: EtherealFarmProgress.RuntimeMemory? = null,
-        decoderCount: Int = 0,
-        computing: Boolean = false,
-        stateFound: Boolean = true,
-        recovery: Boolean = false,
-    ): EtherealFarmProgress.RuntimeObservation = EtherealFarmProgress.RuntimeObservation(
-        saveFound = true,
-        stateFound = stateFound,
-        computing = computing,
-        recovery = recovery,
-        memory = memory,
-        primarySha256 = primarySha,
-        decoded = decoded,
-        decoderCount = decoderCount,
     )
 
     private fun measured(

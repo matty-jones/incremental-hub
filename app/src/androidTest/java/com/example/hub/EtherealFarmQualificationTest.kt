@@ -65,7 +65,7 @@ class EtherealFarmQualificationTest {
             val probe = json(eval(web, PROBE))
             lines += "caseTitle=" + if (
                 ready &&
-                    probe.optString("title") == EtherealFarmSave.TITLE &&
+                    EtherealFarmSave.titleLooksLikeGame(probe.optString("title")) &&
                     probe.optString("prefix") == EtherealFarmSave.PREFIX
             ) {
                 "PASS"
@@ -121,11 +121,13 @@ class EtherealFarmQualificationTest {
                 val newer = "EFCASG" + "B" + "A".repeat(15)
                 eval(web, "localStorage.setItem('${EtherealFarmSave.PRIMARY}', ${JSONObject.quote(newer)}); 'ok'")
                 val future = peek(web)
-                val futureRejected = future is PeekOutcome.Value && !valid(future.payload)
+                val futureKept = future is PeekOutcome.Value &&
+                    valid(future.payload) &&
+                    adapter.summarize(future.payload).standing == com.example.hub.games.SaveStanding.UNORDERABLE
                 eval(web, "localStorage.setItem('${EtherealFarmSave.PRIMARY}', ${JSONObject.quote(primary)}); 'ok'")
                 val restored = peek(web)
                 lines += "caseTruncated=" + if (truncatedRejected) "PASS" else "FAIL"
-                lines += "caseNewer=" + if (futureRejected) "PASS" else "FAIL"
+                lines += "caseNewer=" + if (futureKept) "PASS" else "FAIL"
                 lines += "caseRestored=" + if (restored is PeekOutcome.Value && restored.payload == captured) {
                     "PASS"
                 } else {

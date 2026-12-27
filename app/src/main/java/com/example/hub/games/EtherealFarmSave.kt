@@ -1,18 +1,22 @@
 package com.example.hub.games
 
 /**
- * Header rules from Ethereal Farm `decState` at upstream `05a2d00e` (v0.18.5).
- * The body stays opaque. Hub does not implement the game's LZ77 codec.
+ * Header rules from Ethereal Farm `decState`. The body stays opaque. Hub does
+ * not implement the game's LZ77 codec.
  *
  * A current save is `EF`, four version characters, one ticks-code character,
  * the compressed body, and a 16-character checksum. When the first version
  * character is `A` or `B`, the game still uses the older three-character
  * version and the ticks code moves one character left.
+ *
+ * Structural recognition accepts any header above [MIN_EXCLUSIVE_VERSION].
+ * [LAST_OBSERVED_VERSION] is diagnostic. A newer version is still a native
+ * save; Hub does not claim that an older game build can load it.
  */
 internal object EtherealFarmSave {
     const val PREFIX = "ef_state"
-    const val TITLE = "Ethereal Farm v0.18.5"
-    const val MAX_VERSION = 525445
+    const val TITLE_PREFIX = "Ethereal Farm"
+    const val LAST_OBSERVED_VERSION = 525445
     const val MIN_EXCLUSIVE_VERSION = 4096 + 7
     const val PRIMARY = "ef_state"
     const val UNDO = "ef_state_undo"
@@ -31,7 +35,10 @@ internal object EtherealFarmSave {
     data class Header(
         val version: Int,
         val ticksCode: Int,
-    )
+    ) {
+        val newerThanObserved: Boolean
+            get() = version > LAST_OBSERVED_VERSION
+    }
 
     fun acceptable(payload: String): Boolean = header(payload) != null
 
@@ -51,13 +58,18 @@ internal object EtherealFarmSave {
         } else {
             first * 262144 + second * 4096 + third * 64 + fourth
         }
-        if (version > MAX_VERSION || version <= MIN_EXCLUSIVE_VERSION) return null
+        if (version <= MIN_EXCLUSIVE_VERSION) return null
         val ticksIndex = if (legacy) 5 else 6
         if (payload.length <= ticksIndex) return null
         return Header(version, digit(payload[ticksIndex]))
     }
 
     fun fresh(payload: String): Boolean = header(payload)?.ticksCode == 0
+
+    fun titleLooksLikeGame(title: String?): Boolean {
+        val text = title?.trim().orEmpty()
+        return text.startsWith(TITLE_PREFIX) || text.startsWith("Beta $TITLE_PREFIX")
+    }
 
     private fun digit(char: Char): Int = ALPHABET.indexOf(char)
 }

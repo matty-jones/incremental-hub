@@ -9,22 +9,21 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
- * Ethereal Farm 0.18.5 at `https://lodev.org/etherealfarm/`.
+ * Ethereal Farm at `https://lodev.org/etherealfarm/`.
  *
- * The live page sets `localstorageNameHTML` to `ef_state`. The minified
- * bundle does not publish `saveNow` or `state`. Automatic capture calls the
- * save function by its source shape and never opens the menu. Undo is a
+ * The live page sets `localstorageNameHTML` to `ef_state`. Capture calls the
+ * game's save function only when exactly one short function matches stable
+ * game-logic markers. Otherwise Hub reads the persisted keys. Undo is a
  * resume candidate only when the primary key is absent. Daily, success,
  * previous-version, and recover keys are restored and not ranked.
- * `ef_hub_progress` is Hub's measurement of the live counters and is not a
- * game key.
+ * `ef_hub_progress` is Hub's optional measurement and is not a game key.
  *
  * Time catch-up is `update()` reading `state.prevtime`. Hub does not call
  * a second offline function.
  */
 class EtherealFarmAdapter : GameAdapter {
     override val adapterId: String = "ethereal-farm-adapter"
-    override val adapterVersion: String = "1.2.0"
+    override val adapterVersion: String = "1.3.0"
     override val storageKey: String = EtherealFarmSave.PRIMARY
     override val usesSaveEnvelope: Boolean = true
     override val readinessScript: String = JS_READY
@@ -89,8 +88,7 @@ class EtherealFarmAdapter : GameAdapter {
     override suspend fun captureBundle(webView: WebView, result: QualificationResult): SaveBundle? {
         decline = null
         freshness = CaptureFreshness.CURRENT
-        val manual = purpose == CapturePurpose.MANUAL
-        val started = evaluateCapture(webView, jsCapture(manual)) ?: return null
+        val started = evaluateCapture(webView, JS_CAPTURE) ?: return null
         val json = if (started.optBoolean("pending")) awaitCapture(webView, started) else started
         report = captureLine(json)
         if (json.optBoolean("deferred", false) && !json.optBoolean("persistedOnly", false)) {
@@ -102,29 +100,9 @@ class EtherealFarmAdapter : GameAdapter {
         }
         if (!json.optBoolean("ok", false)) return null
         val keys = json.optJSONObject("keys") ?: return null
-        val progress = json.optJSONObject("progress")
-        val primary = keys.optString(EtherealFarmSave.PRIMARY)
-        if (!json.optBoolean("persistedOnly") && progress != null && primary.isNotEmpty()) {
-            progress.put("v", 2)
-            progress.put("sha256", PayloadDigest.sha256(primary))
-            val literal = JSONObject.quote(progress.toString())
-            withTimeoutOrNull(2_000L) {
-                evaluateJs(webView, "localStorage.setItem('${EtherealFarmProgress.KEY}', $literal); 'ok'")
-            }
-            keys.put(EtherealFarmProgress.KEY, progress.toString())
-        }
         val bundle = acceptedBundle(keys) ?: return null
-        if (json.optBoolean("persistedOnly")) {
-            decline = null
-            return bundle
-        }
-        val encoded = SaveEnvelope.encode(bundle.slots)
-        if (EtherealFarmProgress.record(encoded).measured) {
-            decline = null
-            return bundle
-        }
-        decline = declineFor("unmeasured")
-        return null
+        decline = null
+        return bundle
     }
 
     private suspend fun awaitCapture(webView: WebView, started: JSONObject): JSONObject {
@@ -162,10 +140,9 @@ class EtherealFarmAdapter : GameAdapter {
         val before = json.optInt("primaryBefore", -1)
         val after = json.optInt("primaryAfter", -1)
         return "capture purpose=${purpose.name.lowercase()} saveCount=${json.optInt("saveCount", -1)} " +
-            "guardCount=${json.optInt("guardCount", -1)} guardInvoked=${json.optBoolean("guardInvoked")} " +
-            "guardResult=${json.opt("guardResult")} method=${json.optString("method")} " +
-            "callback=${json.optString("callback")} persistedOnly=${json.optBoolean("persistedOnly")} " +
-            "reason=${json.optString("reason")} primaryBefore=$before primaryAfter=$after"
+            "method=${json.optString("method")} callback=${json.optString("callback")} " +
+            "persistedOnly=${json.optBoolean("persistedOnly")} reason=${json.optString("reason")} " +
+            "primaryBefore=$before primaryAfter=$after"
     }
 
     private fun acceptedBundle(json: JSONObject): SaveBundle? {
@@ -219,6 +196,7 @@ class EtherealFarmAdapter : GameAdapter {
         val measured = EtherealFarmProgress.describe(payload)
         val detail = "version=${viewed.header.version} ticks=${viewed.header.ticksCode} " +
             "source=${viewed.source} backups=${viewed.backups}" +
+            (if (viewed.header.newerThanObserved) " newer=opaque" else "") +
             (if (measured == null) "" else " $measured")
         return SaveSummary(viewed.standing, viewed.header.version, detail, payload.length)
     }
@@ -230,160 +208,83 @@ class EtherealFarmAdapter : GameAdapter {
         EtherealFarmProgress.classify(candidate, reference)
 
     override suspend fun confirmNativeLoad(webView: WebView, intendedPayload: String?): RuntimeVerdict {
-        val decision = readRuntime(webView, intendedPayload)
+        val decision = readNativeLoad(webView, intendedPayload)
         lastRuntimeDecision = decision
         return decision.verdict
     }
 
-    override suspend fun runtimeVerdict(webView: WebView, importedPayload: String): RuntimeVerdict =
-        confirmNativeLoad(webView, importedPayload)
+    override suspend fun runtimeVerdict(webView: WebView, importedPayload: String): RuntimeVerdict {
+        if (standingOf(importedPayload) == null) return RuntimeVerdict.REJECTED
+        val ready = awaitReady(webView, 5_000L)
+        if (!ready) return RuntimeVerdict.DEFERRED
+        val evidence = readLoadEvidence(webView) ?: return RuntimeVerdict.DEFERRED
+        if (evidence.optBoolean("computing")) return RuntimeVerdict.DEFERRED
+        if (evidence.optBoolean("loadingFailed")) return RuntimeVerdict.REJECTED
+        if (evidence.optString("prefix") != EtherealFarmSave.PREFIX) return RuntimeVerdict.REJECTED
+        val decoded = SaveEnvelope.decode(importedPayload, envelopePolicy())
+        if (decoded !is EnvelopeDecode.Ok) return RuntimeVerdict.REJECTED
+        val matched = decoded.bundle.slots.all { slot -> storedValue(evidence, slot.name) == slot.value }
+        return if (matched) RuntimeVerdict.ACCEPTED else RuntimeVerdict.REJECTED
+    }
 
-    private suspend fun readRuntime(
+    private suspend fun readNativeLoad(
         webView: WebView,
         intendedPayload: String?,
     ): RuntimeDecision {
-        val expected = EtherealFarmProgress.describe(intendedPayload) ?: "none"
-        if (EtherealFarmProgress.intendedPrimary(intendedPayload) == null) {
-            return EtherealFarmProgress.verifyRuntime(
-                intendedPayload,
-                EtherealFarmProgress.RuntimeObservation(
-                    saveFound = false,
-                    stateFound = false,
-                    computing = false,
-                    recovery = false,
-                    memory = EtherealFarmProgress.RuntimeMemory(),
-                    primarySha256 = null,
-                    decoded = null,
-                    decoderCount = 0,
-                ),
+        val evidence = readLoadEvidence(webView)
+        if (evidence == null || evidence.has("error")) {
+            return RuntimeDecision(
+                RuntimeVerdict.ACCEPTED,
+                "unmeasured",
+                EtherealFarmProgress.describe(intendedPayload) ?: "none",
+                "unavailable",
+                false,
+                "",
             )
         }
+        return EtherealFarmProgress.nativeLoad(
+            intendedPayload,
+            bootSeen = evidence.optBoolean("bootSeen"),
+            hadPrimary = if (evidence.has("hadPrimary") && !evidence.isNull("hadPrimary")) {
+                evidence.optBoolean("hadPrimary")
+            } else {
+                null
+            },
+            currentPrimary = evidence.optString("current").ifBlank { null },
+            loadingFailed = evidence.optBoolean("loadingFailed"),
+        )
+    }
+
+    private suspend fun readLoadEvidence(webView: WebView): JSONObject? {
         val raw = try {
-            withTimeoutOrNull(5_000L) {
-                evaluateJs(webView, jsRuntimeProbe(EtherealFarmProgress.intendedPrimary(intendedPayload)))
-            }
-        } catch (e: Exception) {
-            return deferredDecision("exception", expected, e.javaClass.simpleName)
-        } ?: return deferredDecision("timeout", expected, "timeout")
-        val text = unwrapJsResult(raw) ?: return deferredDecision("unreadable", expected, "unreadable")
-        val json = try {
-            JSONObject(text)
+            withTimeoutOrNull(5_000L) { evaluateJs(webView, JS_LOAD_EVIDENCE) }
         } catch (_: Exception) {
-            return deferredDecision("unreadable", expected, "unreadable")
-        }
-        return EtherealFarmProgress.verifyRuntime(intendedPayload, observationOf(json))
-    }
-
-    private fun deferredDecision(
-        reason: String,
-        expected: String,
-        actual: String,
-    ): RuntimeDecision {
-        return EtherealFarmProgress.verifyRuntime(
-            null,
-            EtherealFarmProgress.RuntimeObservation(
-                saveFound = false,
-                stateFound = false,
-                computing = false,
-                recovery = false,
-                memory = EtherealFarmProgress.RuntimeMemory(),
-                primarySha256 = null,
-                decoded = null,
-                decoderCount = 0,
-            ),
-        ).let { fresh ->
-            fresh.copy(verdict = RuntimeVerdict.DEFERRED, reason = reason, expected = expected, actual = actual)
-        }
-    }
-
-    private fun observationOf(json: JSONObject): EtherealFarmProgress.RuntimeObservation {
-        val slots = json.optJSONArray("slots")
-        val slotText = buildString {
-            if (slots == null) return@buildString
-            for (index in 0 until slots.length()) {
-                val row = slots.optJSONObject(index) ?: continue
-                if (isNotEmpty()) append(' ')
-                append(row.optString("name"))
-                append('=')
-                if (row.optBoolean("absent")) {
-                    append("absent")
-                } else {
-                    append(row.optInt("length"))
-                    append('/')
-                    append(row.optString("sha256").take(12))
-                }
-            }
-        }
-        val dropped = json.optJSONArray("dropped")?.length() ?: json.optInt("dropped", 0)
-        return EtherealFarmProgress.RuntimeObservation(
-            saveFound = json.optBoolean("saveFound"),
-            stateFound = json.optBoolean("stateFound"),
-            computing = json.optBoolean("computing"),
-            recovery = json.optBoolean("recovery"),
-            memory = memoryOf(json.optJSONObject("memory")),
-            primarySha256 = json.optString("primarySha256").ifBlank { null },
-            decoded = json.optJSONObject("decoded")?.let(::memoryOf),
-            decoderCount = json.optInt("decoderCount"),
-            slots = slotText,
-            droppedWrites = dropped,
-        )
-    }
-
-    private fun memoryOf(json: JSONObject?): EtherealFarmProgress.RuntimeMemory {
-        if (json == null) return EtherealFarmProgress.RuntimeMemory()
-        return EtherealFarmProgress.RuntimeMemory(
-            start = decimalField(json, "start"),
-            ticks = tickField(json, "ticks"),
-            runtime = decimalField(json, "runtime"),
-            tree = decimalField(json, "tree"),
-            tree2 = decimalField(json, "tree2"),
-            planted = decimalField(json, "planted"),
-            resets = decimalField(json, "resets"),
-            paused = if (json.has("paused")) json.optBoolean("paused") else null,
-        )
-    }
-
-    private fun decimalField(json: JSONObject, name: String): java.math.BigDecimal? {
-        val raw = json.optString(name, "")
-        if (raw.isBlank()) return null
+            return null
+        } ?: return null
+        val text = unwrapJsResult(raw) ?: return null
         return try {
-            java.math.BigDecimal(raw).takeIf { it.signum() >= 0 }
+            JSONObject(text)
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun tickField(json: JSONObject, name: String): java.math.BigInteger? {
-        val raw = json.optString(name, "")
-        if (raw.isBlank() || raw.any { it == 'e' || it == 'E' || it == '.' }) return null
-        return raw.toBigIntegerOrNull()?.takeIf { it.signum() >= 0 }
-    }
-
     override fun chooseStored(candidates: List<String>): String? {
         val pointer = candidates.firstOrNull() ?: return null
         val standing = summarize(pointer).standing
-        return if (standing == SaveStanding.FRESH || standing == SaveStanding.PROGRESSED) pointer else null
+        return if (
+            standing == SaveStanding.FRESH ||
+            standing == SaveStanding.PROGRESSED ||
+            standing == SaveStanding.UNORDERABLE
+        ) {
+            pointer
+        } else {
+            null
+        }
     }
 
-    override suspend fun acceptsRuntime(webView: WebView, importedPayload: String): Boolean {
-        if (standingOf(importedPayload) == null) return false
-        val raw = try {
-            withTimeoutOrNull(5_000L) { evaluateJs(webView, JS_RUNTIME) }
-        } catch (_: Exception) {
-            return false
-        } ?: return false
-        val text = unwrapJsResult(raw) ?: return false
-        val json = try {
-            JSONObject(text)
-        } catch (_: Exception) {
-            return false
-        }
-        if (json.optString("prefix") != EtherealFarmSave.PREFIX) return false
-        if (json.optString("title") != EtherealFarmSave.TITLE) return false
-        val decoded = SaveEnvelope.decode(importedPayload, envelopePolicy())
-        if (decoded !is EnvelopeDecode.Ok) return false
-        return decoded.bundle.slots.all { slot -> storedValue(json, slot.name) == slot.value }
-    }
+    override suspend fun acceptsRuntime(webView: WebView, importedPayload: String): Boolean =
+        runtimeVerdict(webView, importedPayload) == RuntimeVerdict.ACCEPTED
 
     private fun readSlots(json: JSONObject): SaveBundle {
         val names = listOf(EtherealFarmSave.PRIMARY) +
@@ -394,15 +295,7 @@ class EtherealFarmAdapter : GameAdapter {
 
     private fun declineFor(reason: String): String = when (reason) {
         "computing" -> DECLINE_COMPUTING
-        "dialog" -> DECLINE_DIALOG
-        "protected" -> DECLINE_PROTECTED
-        "nosave" -> DECLINE_NO_SAVE
-        "unmeasured" -> DECLINE_UNMEASURED
-        "predicate-missing" -> DECLINE_PREDICATE_MISSING
-        "predicate-ambiguous" -> DECLINE_PREDICATE_AMBIGUOUS
-        "predicate-error" -> DECLINE_PREDICATE_ERROR
         "callback-timeout" -> DECLINE_CALLBACK
-        "payload-mismatch" -> DECLINE_MISMATCH
         else -> DECLINE_NO_SAVE
     }
 
@@ -435,9 +328,14 @@ class EtherealFarmAdapter : GameAdapter {
         val present = EtherealFarmSave.BACKUPS.filter { name ->
             decoded.bundle.slot(name)?.value != null
         }
+        val standing = when {
+            header.newerThanObserved -> SaveStanding.UNORDERABLE
+            header.ticksCode == 0 -> SaveStanding.FRESH
+            else -> SaveStanding.PROGRESSED
+        }
         return Viewed(
             header = header,
-            standing = if (header.ticksCode == 0) SaveStanding.FRESH else SaveStanding.PROGRESSED,
+            standing = standing,
             source = if (primary != null) "primary" else "undo",
             backups = if (present.isEmpty()) "none" else present.joinToString(","),
         )
@@ -446,7 +344,7 @@ class EtherealFarmAdapter : GameAdapter {
     private suspend fun evaluateJs(webView: WebView, script: String): String? {
         val deferred = CompletableDeferred<String?>()
         val callback: ValueCallback<String?> = ValueCallback { deferred.complete(it) }
-        webView.evaluateJavascript(script, callback)
+        webView.post { webView.evaluateJavascript(script, callback) }
         return deferred.await()
     }
 
@@ -460,55 +358,13 @@ class EtherealFarmAdapter : GameAdapter {
     companion object {
         private const val DECLINE_COMPUTING =
             "Capture deferred: Computing is on screen. Last good snapshot was kept."
-        private const val DECLINE_DIALOG =
-            "Capture deferred: a configuration dialog is changing the save. Last good snapshot was kept."
-        private const val DECLINE_PROTECTED =
-            "Capture deferred: the game is protecting this save. Last good snapshot was kept."
         private const val DECLINE_NO_SAVE =
-            "Capture deferred: the game's save function is missing. Last good snapshot was kept."
-        private const val DECLINE_UNMEASURED =
-            "Capture deferred: Hub cannot measure this save's progress. Last good snapshot was kept."
-        private const val DECLINE_PREDICATE_MISSING =
-            "Capture deferred: the automatic-save check could not be found. Last good snapshot was kept."
-        private const val DECLINE_PREDICATE_AMBIGUOUS =
-            "Capture deferred: the automatic-save check was ambiguous. Last good snapshot was kept."
-        private const val DECLINE_PREDICATE_ERROR =
-            "Capture deferred: the automatic-save check failed. Last good snapshot was kept."
+            "Capture deferred: no Ethereal Farm save could be read. Last good snapshot was kept."
         private const val DECLINE_CALLBACK =
             "Capture deferred: the game did not finish saving. Last good snapshot was kept."
-        private const val DECLINE_MISMATCH =
-            "Capture deferred: the save did not match the stored copy. Last good snapshot was kept."
 
         internal fun etherealSaveSource(src: String): Boolean =
             src.length < 400 && src.contains("86400") && src.contains("a&&a(b)") && src.contains("%2")
-
-        internal fun etherealGuardSource(src: String): Boolean {
-            if (src.length > 180) return false
-            if (!GUARD_HEADER.containsMatchIn(src)) return false
-            if (src.split(">0").size - 1 != 6) return false
-            if (!src.contains("||")) return false
-            return src.contains("?!0:!1") || src.contains("?true:false")
-        }
-
-        private val GUARD_HEADER = Regex("^function\\s+\\w+\\(\\)")
-
-        /**
-         * Production bundle `minified.js?v=20261108`, v0.18.5, numeric version 525445.
-         * SHA-256 of that file. The two function bodies are the contract markers,
-         * not a copy of the game.
-         */
-        /**
-         * `decState` in `minified.js?v=20261108`. The size check is unique in that
-         * bundle. A renamed compiler output simply finds no decoder and uses the
-         * legacy comparison instead of calling an unrelated function.
-         */
-        internal const val BUNDLE_DECODE = "length>1E7)return mN(10)"
-
-        internal const val BUNDLE_SHA256 = "31d92bf630dde8dfe79dac762b58ee24564a1ad930b6ba86ee44312bfbf1be5f"
-        internal const val BUNDLE_SAVE =
-            "function SN(a){DN(E,function(b){m.Cg(b,hm);if(!FY){var d=m.getTime();if(d>EY+86400){var e=Math.floor(d/86400)%2;e==0&&m.Cg(b,mm);e==1&&m.Cg(b,nm);EY=d}}a&&a(b)})}"
-        internal const val BUNDLE_GUARD =
-            "function MZ(){return \$N?E.zj>0:E.sa>0||E.Ve>0||E.bi>0||E.ci>0||E.wj>0?!0:!1}"
 
         private val KEYS_JS =
             "[" + (listOf(EtherealFarmSave.PRIMARY) + EtherealFarmSave.BACKUPS + EtherealFarmProgress.KEY)
@@ -527,67 +383,39 @@ class EtherealFarmAdapter : GameAdapter {
 
         private val JS_PROBE =
             "(function(){ return window.localstorageNameHTML === '${EtherealFarmSave.PREFIX}' ||" +
-                " (document.title || '').indexOf('Ethereal Farm') === 0; })()"
+                " (document.title || '').indexOf('${EtherealFarmSave.TITLE_PREFIX}') >= 0; })()"
 
         internal val JS_READY =
             "(function(){" +
                 " if (window.__hubStorageBootstrap) return false;" +
-                " if (document.title !== '${EtherealFarmSave.TITLE}') return false;" +
-                " if (window.localstorageNameHTML !== '${EtherealFarmSave.PREFIX}') return false;" +
+                " var prefix = window.localstorageNameHTML === '${EtherealFarmSave.PREFIX}';" +
+                " var title = (document.title || '');" +
+                " var named = prefix || title.indexOf('${EtherealFarmSave.TITLE_PREFIX}') >= 0;" +
+                " if (!named) return false;" +
+                " var computing = false;" +
+                " var nodes = document.body ? document.body.querySelectorAll('div') : [];" +
+                " for (var i = 0; i < nodes.length && i < 400; i++) {" +
+                " var text = (nodes[i].innerText || '').replace(/\\s+/g, ' ').trim();" +
+                " if (text.length > 24) continue;" +
+                " if (text !== 'Computing' && text !== 'Computing Paused' && text.indexOf('Computing ') !== 0) continue;" +
+                " var rect = nodes[i].getBoundingClientRect();" +
+                " if (rect.width > 1 && rect.height > 1) { computing = true; break; }" +
+                " }" +
+                " if (computing && prefix) return true;" +
                 " var button = document.getElementById('settings_button');" +
                 " if (!button) return false;" +
                 " var buttonBox = button.getBoundingClientRect();" +
                 " if (!(buttonBox.width > 1 && buttonBox.height > 1)) return false;" +
-                " var nodes = document.querySelectorAll('canvas, [role=\"cell\"], .pixelated');" +
-                " for (var i = 0; i < nodes.length; i++) {" +
-                " var box = nodes[i].getBoundingClientRect();" +
+                " var cells = document.querySelectorAll('canvas, [role=\"cell\"], .pixelated');" +
+                " for (var c = 0; c < cells.length; c++) {" +
+                " var box = cells[c].getBoundingClientRect();" +
                 " if (box.width > 1 && box.height > 1) return true;" +
                 " }" +
                 " return false;" +
                 "})()"
 
-        internal fun bootScript(holdWrites: Boolean): String {
-            val hold = if (holdWrites) "true" else "false"
-            val fence = if (!holdWrites) {
-                ""
-            } else {
-                " if (!window.__hubEfGuarded) {" +
-                    " window.__hubEfGuarded = true;" +
-                    " window.__hubEfHold = $hold;" +
-                    " var dropped = [];" +
-                    " window.__hubEfStorage = {dropped: dropped};" +
-                    " var real = window.localStorage;" +
-                    " function note(op, key, value) {" +
-                    " var text = value == null ? '' : String(value);" +
-                    " dropped.push({op: op, key: String(key).slice(0, 64), length: text.length, sha256: sha256(text)});" +
-                    " if (dropped.length > 12) dropped.shift();" +
-                    " }" +
-                    " var proxy = new Proxy(real, {" +
-                    " get: function(target, prop) {" +
-                    " if (prop === 'setItem') return function(k, v) {" +
-                    " if (window.__hubEfHold) { note('set', k, v); return; }" +
-                    " return target.setItem(k, v); };" +
-                    " if (prop === 'removeItem') return function(k) {" +
-                    " if (window.__hubEfHold) { note('remove', k, ''); return; }" +
-                    " return target.removeItem(k); };" +
-                    " if (prop === 'clear') return function() {" +
-                    " if (window.__hubEfHold) { note('clear', '*', ''); return; }" +
-                    " return target.clear(); };" +
-                    " var value = target[prop];" +
-                    " return typeof value === 'function' ? value.bind(target) : value;" +
-                    " }," +
-                    " set: function(target, prop, value) {" +
-                    " if (window.__hubEfHold) { note('assign', prop, value); return true; }" +
-                    " target[prop] = value; return true;" +
-                    " }" +
-                    " });" +
-                    " try {" +
-                    " Object.defineProperty(window, 'localStorage', {configurable: true, get: function() { return proxy; }});" +
-                    " } catch (e) { try { window.localStorage = proxy; } catch (e2) {} }" +
-                    " }"
-            }
-            return "(function(){" +
-                JS_SHA256 +
+        internal val JS_BOOT_OBSERVER =
+            "(function(){" +
                 " var value = null;" +
                 " var readable = false;" +
                 " try {" +
@@ -599,119 +427,7 @@ class EtherealFarmAdapter : GameAdapter {
                 " hadPrimary: value != null && value !== ''," +
                 " primary: value" +
                 " };" +
-                fence +
                 "})();"
-        }
-
-        internal val JS_BOOT_OBSERVER: String
-            get() = bootScript(holdWrites = false)
-
-        internal val JS_RELEASE_WRITES =
-            "(function(){ try { window.__hubEfHold = false; return 'released'; } catch (e) { return 'error'; } })()"
-
-        internal fun jsSlotFingerprint(): String =
-            "(function(){" +
-                JS_SHA256 +
-                " var names = $KEYS_JS;" +
-                " var parts = [];" +
-                " for (var i = 0; i < names.length; i++) {" +
-                " var value = null;" +
-                " try { value = window.localStorage.getItem(names[i]); } catch (e) {}" +
-                " if (value == null || value === '') { parts.push(names[i] + '=absent'); continue; }" +
-                " parts.push(names[i] + '=' + value.length + '/' + sha256(value).slice(0, 12));" +
-                " }" +
-                " return parts.join(' ');" +
-                "})()"
-
-        internal fun jsRuntimeProbe(intendedPrimary: String?): String {
-            val quoted = JSONObject.quote(intendedPrimary ?: "")
-            return "(function(){" +
-                " try {" +
-                JS_SHA256 +
-                " var intended = $quoted;" +
-                " function sourceOf(fn) {" +
-                " try { return Function.prototype.toString.call(fn); } catch (e) { return ''; }" +
-                " }" +
-                " function isSave(src) {" +
-                " return src.length < 400 && src.indexOf('86400') !== -1 && src.indexOf('a&&a(b)') !== -1 && src.indexOf('%2') !== -1;" +
-                " }" +
-                " function num(value) {" +
-                " if (typeof value !== 'number' || !isFinite(value)) return null;" +
-                " var rendered = String(value);" +
-                " if (rendered.indexOf('e') !== -1 || rendered.indexOf('E') !== -1) return null;" +
-                " return rendered;" +
-                " }" +
-                " function readCounters(state) {" +
-                " if (!state) return null;" +
-                " return {start:num(state.Vc), ticks:num(state.Pk), runtime:num(state.Af)," +
-                " tree:num(state.D), tree2:num(state.W), planted:num(state.ci), resets:num(state.sa)," +
-                " paused:state.paused === true};" +
-                " }" +
-                " var names = Object.getOwnPropertyNames(window);" +
-                " var saveFn = null;" +
-                " var saveCount = 0;" +
-                " var decoderFn = null;" +
-                " var decoderCount = 0;" +
-                " for (var n = 0; n < names.length; n++) {" +
-                " var fn;" +
-                " try { fn = window[names[n]]; } catch (e) { continue; }" +
-                " if (typeof fn !== 'function') continue;" +
-                " var src = sourceOf(fn);" +
-                " if (isSave(src)) { saveFn = fn; saveCount++; }" +
-                " if (src.indexOf('${BUNDLE_DECODE}') !== -1) { decoderFn = fn; decoderCount++; }" +
-                " }" +
-                " var state = null;" +
-                " if (saveCount === 1 && saveFn) {" +
-                " var saveSource = sourceOf(saveFn);" +
-                " var stateMatch = saveSource.match(/^function\\s+\\w+\\(\\w+\\)\\{\\w+\\((\\w+),/);" +
-                " state = stateMatch && window[stateMatch[1]];" +
-                " }" +
-                " var memory = readCounters(state);" +
-                " var decoded = null;" +
-                " if (decoderCount === 1 && decoderFn && intended) {" +
-                " try { decoded = readCounters(decoderFn(intended)); } catch (e) { decoded = null; }" +
-                " }" +
-                " var computing = false;" +
-                " var nodes = document.body ? document.body.querySelectorAll('div') : [];" +
-                " for (var i = 0; i < nodes.length && i < 400; i++) {" +
-                " var text = (nodes[i].innerText || '').replace(/\\s+/g, ' ').trim();" +
-                " if (text.length > 24) continue;" +
-                " if (text !== 'Computing' && text !== 'Computing Paused' && text.indexOf('Computing ') !== 0) continue;" +
-                " var rect = nodes[i].getBoundingClientRect();" +
-                " if (rect.width > 1 && rect.height > 1) { computing = true; break; }" +
-                " }" +
-                " var recovery = false;" +
-                " for (var r = 0; r < nodes.length && r < 400; r++) {" +
-                " var line = (nodes[r].innerText || '').replace(/\\s+/g, ' ').trim();" +
-                " if (line.indexOf('Loading failed') === -1) continue;" +
-                " var box = nodes[r].getBoundingClientRect();" +
-                " if (box.width > 1 && box.height > 1) { recovery = true; break; }" +
-                " }" +
-                " var keyNames = $KEYS_JS;" +
-                " var slots = [];" +
-                " var primarySha = '';" +
-                " var primaryLength = 0;" +
-                " for (var k = 0; k < keyNames.length; k++) {" +
-                " var stored = null;" +
-                " try { stored = window.localStorage.getItem(keyNames[k]); } catch (e) {}" +
-                " if (stored == null || stored === '') { slots.push({name: keyNames[k], absent: true}); continue; }" +
-                " var digest = sha256(stored);" +
-                " slots.push({name: keyNames[k], absent: false, length: stored.length, sha256: digest});" +
-                " if (keyNames[k] === '${EtherealFarmSave.PRIMARY}') { primarySha = digest; primaryLength = stored.length; }" +
-                " }" +
-                " var dropped = (window.__hubEfStorage && window.__hubEfStorage.dropped) || [];" +
-                " var droppedBrief = [];" +
-                " for (var d = 0; d < dropped.length && d < 8; d++) {" +
-                " droppedBrief.push({op: dropped[d].op, key: dropped[d].key, length: dropped[d].length, sha256: dropped[d].sha256});" +
-                " }" +
-                " return JSON.stringify({saveFound: saveCount === 1, stateFound: !!(memory && memory.start != null && memory.ticks != null)," +
-                " computing: computing, recovery: recovery, memory: memory, decoded: decoded, decoderCount: decoderCount," +
-                " primarySha256: primarySha, primaryLength: primaryLength, slots: slots, dropped: droppedBrief});" +
-                " } catch (e) {" +
-                " return JSON.stringify({saveFound:false,stateFound:false,computing:false,recovery:false,decoderCount:0,slots:[],dropped:[]});" +
-                " }" +
-                "})()"
-        }
 
         private val JS_SHA256 =
             "function sha256(ascii){" +
@@ -742,32 +458,65 @@ class EtherealFarmAdapter : GameAdapter {
                 "for(i=0;i<8;i++){for(j=3;j+1;j--){var b=(hash[i]>>(j*8))&255;result+=((b<16)?'0':'')+b.toString(16);}}" +
                 "return result;}"
 
-        internal val JS_BOOT_READ =
+        internal fun jsSlotFingerprint(): String =
+            "(function(){" +
+                JS_SHA256 +
+                " var names = $KEYS_JS;" +
+                " var parts = [];" +
+                " for (var i = 0; i < names.length; i++) {" +
+                " var value = null;" +
+                " try { value = window.localStorage.getItem(names[i]); } catch (e) {}" +
+                " if (value == null || value === '') { parts.push(names[i] + '=absent'); continue; }" +
+                " parts.push(names[i] + '=' + value.length + '/' + sha256(value).slice(0, 12));" +
+                " }" +
+                " return parts.join(' ');" +
+                "})()"
+
+        internal val JS_LOAD_EVIDENCE =
             "(function(){" +
                 " try {" +
+                " $JS_READ" +
+                " var keys = readKeys();" +
                 " var boot = window.__hubEfBoot || null;" +
                 " var current = null;" +
                 " try { current = window.localStorage.getItem('${EtherealFarmSave.PRIMARY}'); } catch (e) {}" +
-                " return JSON.stringify({" +
-                " seen: !!(boot && boot.seen)," +
-                " hadPrimary: boot ? boot.hadPrimary : null," +
-                " primary: boot ? boot.primary : null," +
-                " current: current" +
-                " });" +
-                " } catch (e) {" +
-                " return JSON.stringify({seen:false,hadPrimary:null,primary:null,current:null});" +
+                " var computing = false;" +
+                " var loadingFailed = false;" +
+                " var nodes = document.body ? document.body.querySelectorAll('div') : [];" +
+                " for (var i = 0; i < nodes.length && i < 400; i++) {" +
+                " var text = (nodes[i].innerText || '').replace(/\\s+/g, ' ').trim();" +
+                " var rect = nodes[i].getBoundingClientRect();" +
+                " if (!(rect.width > 1 && rect.height > 1)) continue;" +
+                " if (text.length <= 24 && (text === 'Computing' || text === 'Computing Paused' || text.indexOf('Computing ') === 0)) computing = true;" +
+                " if (text.indexOf('Loading failed') !== -1) loadingFailed = true;" +
                 " }" +
+                " keys.prefix = window.localstorageNameHTML || '';" +
+                " keys.title = document.title || '';" +
+                " keys.bootSeen = !!(boot && boot.seen);" +
+                " keys.hadPrimary = boot ? boot.hadPrimary : null;" +
+                " keys.current = current;" +
+                " keys.computing = computing;" +
+                " keys.loadingFailed = loadingFailed;" +
+                " return JSON.stringify(keys);" +
+                " } catch (e) { return JSON.stringify({error:'storage'}); }" +
                 "})()"
 
-        internal val JS_CAPTURE = jsCapture(manual = false)
-
-        internal fun jsCapture(manual: Boolean): String =
+        internal val JS_CAPTURE =
             "(function(){" +
                 " try {" +
-                " var manual = ${if (manual) "true" else "false"};" +
-                " function decline(reason, extra) {" +
+                " function persisted(reason, extra) {" +
+                " $JS_READ" +
+                " var keys = readKeys();" +
+                " var primary = keys['${EtherealFarmSave.PRIMARY}'] || '';" +
                 " var out = extra || {};" +
-                " out.deferred = true; out.ok = false; out.reason = reason; out.method = 'markers';" +
+                " if (primary.indexOf('EF') !== 0) {" +
+                " out.deferred = true; out.ok = false; out.reason = reason || 'nosave';" +
+                " return JSON.stringify(out);" +
+                " }" +
+                " out.ok = true; out.persistedOnly = true; out.deferred = false;" +
+                " out.reason = reason || 'persisted'; out.keys = keys; out.method = out.method || 'persisted';" +
+                " out.callback = out.callback || 'none';" +
+                " out.primaryBefore = primary.length; out.primaryAfter = primary.length;" +
                 " return JSON.stringify(out);" +
                 " }" +
                 " function sourceOf(fn) {" +
@@ -776,16 +525,8 @@ class EtherealFarmAdapter : GameAdapter {
                 " function isSave(src) {" +
                 " return src.length < 400 && src.indexOf('86400') !== -1 && src.indexOf('a&&a(b)') !== -1 && src.indexOf('%2') !== -1;" +
                 " }" +
-                " function isGuard(src) {" +
-                " if (src.length > 180) return false;" +
-                " if (!/^function\\s+\\w+\\(\\)/.test(src)) return false;" +
-                " if (src.split('>0').length - 1 !== 6) return false;" +
-                " if (src.indexOf('||') === -1) return false;" +
-                " return src.indexOf('?!0:!1') !== -1 || src.indexOf('?true:false') !== -1;" +
-                " }" +
-                " var info = {saveCount:0, guardCount:0, guardInvoked:false, guardResult:null, method:'markers', callback:''};" +
-                " if (window.localstorageNameHTML !== '${EtherealFarmSave.PREFIX}') return decline('nosave', info);" +
-                " if (document.title !== '${EtherealFarmSave.TITLE}') return decline('unmeasured', info);" +
+                " var info = {saveCount:0, method:'markers', callback:''};" +
+                " if (window.localstorageNameHTML !== '${EtherealFarmSave.PREFIX}') return persisted('nosave', info);" +
                 " var nodes = document.body ? document.body.querySelectorAll('div') : [];" +
                 " for (var i = 0; i < nodes.length; i++) {" +
                 " var node = nodes[i];" +
@@ -793,85 +534,40 @@ class EtherealFarmAdapter : GameAdapter {
                 " if (text.length > 24) continue;" +
                 " if (text !== 'Computing' && text !== 'Computing Paused' && text.indexOf('Computing ') !== 0) continue;" +
                 " var rect = node.getBoundingClientRect();" +
-                " if (rect.width > 1 && rect.height > 1) return decline('computing', info);" +
+                " if (rect.width > 1 && rect.height > 1) {" +
+                " info.deferred = true; info.ok = false; info.reason = 'computing';" +
+                " return JSON.stringify(info);" +
                 " }" +
-                " var dialogs = window.Ya;" +
-                " if (!dialogs || typeof dialogs.length !== 'number') return decline('dialog', info);" +
-                " for (var d = 0; d < dialogs.length; d++) {" +
-                " var close = dialogs[d] && dialogs[d].onclose;" +
-                " if (typeof close !== 'function') continue;" +
-                " var closeSource = sourceOf(close);" +
-                " if (closeSource.indexOf('.done=') !== -1 && closeSource.indexOf('.Kp=') !== -1) return decline('dialog', info);" +
                 " }" +
                 " var names = Object.getOwnPropertyNames(window);" +
                 " var saveFn = null;" +
-                " var guardFn = null;" +
                 " for (var n = 0; n < names.length; n++) {" +
                 " var fn;" +
                 " try { fn = window[names[n]]; } catch (e) { continue; }" +
                 " if (typeof fn !== 'function') continue;" +
-                " var src = sourceOf(fn);" +
-                " if (isSave(src)) { saveFn = fn; info.saveCount++; }" +
-                " if (isGuard(src)) { guardFn = fn; info.guardCount++; }" +
+                " if (isSave(sourceOf(fn))) { saveFn = fn; info.saveCount++; }" +
                 " }" +
-                " function readStored() {" +
-                " $JS_READ" +
-                " var keys = readKeys();" +
-                " var before = 0;" +
-                " try { before = (localStorage.getItem('${EtherealFarmSave.PRIMARY}') || '').length; } catch (e) {}" +
-                " return JSON.stringify({ok:true, persistedOnly:true, deferred:false, reason:'persisted', keys:keys," +
-                " saveCount:info.saveCount, guardCount:info.guardCount, guardInvoked:info.guardInvoked," +
-                " guardResult:info.guardResult, method:'markers', callback:'none', primaryBefore:before, primaryAfter:before});" +
-                " }" +
-                " if (info.saveCount !== 1 || !saveFn) return readStored();" +
-                " if (!manual) {" +
-                " if (info.guardCount === 0) return decline('predicate-missing', info);" +
-                " if (info.guardCount !== 1) return decline('predicate-ambiguous', info);" +
-                " info.guardInvoked = true;" +
-                " try { info.guardResult = guardFn() === true; } catch (e) { return decline('predicate-error', info); }" +
-                " if (info.guardResult !== true) return decline('protected', info);" +
-                " }" +
-                " var saveSource = sourceOf(saveFn);" +
-                " var stateMatch = saveSource.match(/^function\\s+\\w+\\(\\w+\\)\\{\\w+\\((\\w+),/);" +
-                " var state = stateMatch && window[stateMatch[1]];" +
-                " if (!state) return decline('unmeasured', info);" +
-                " function num(value) {" +
-                " if (typeof value !== 'number' || !isFinite(value)) return null;" +
-                " var rendered = String(value);" +
-                " if (rendered.indexOf('e') !== -1 || rendered.indexOf('E') !== -1) return null;" +
-                " return rendered;" +
-                " }" +
-                " function readProgress() {" +
-                " return {v:2, start:num(state.Vc), ticks:num(state.Pk), runtime:num(state.Af)," +
-                " tree:num(state.D), tree2:num(state.W), planted:num(state.ci), resets:num(state.sa)," +
-                " paused:state.paused === true};" +
-                " }" +
-                " var beforeProgress = readProgress();" +
-                " if (beforeProgress.start == null || beforeProgress.ticks == null) return decline('unmeasured', info);" +
+                " if (info.saveCount !== 1 || !saveFn) return persisted('persisted', info);" +
                 " var beforeLen = 0;" +
                 " try { beforeLen = (localStorage.getItem('${EtherealFarmSave.PRIMARY}') || '').length; } catch (e) {}" +
-                " var cap = {done:false, payload:null, error:null};" +
+                " var cap = {done:false, payload:null};" +
                 " window.__hubEfCapture = cap;" +
-                " try { saveFn(function(payload){ cap.done = true; cap.payload = payload; cap.progress = readProgress(); }); }" +
-                " catch (e) { return decline('nosave', info); }" +
+                " try { saveFn(function(payload){ cap.done = true; cap.payload = payload; }); }" +
+                " catch (e) { return persisted('nosave', info); }" +
                 " if (!cap.done) {" +
-                " info.callback = 'pending';" +
-                " info.pending = true; info.ok = false; info.primaryBefore = beforeLen;" +
+                " info.callback = 'pending'; info.pending = true; info.ok = false; info.primaryBefore = beforeLen;" +
                 " return JSON.stringify(info);" +
                 " }" +
                 " info.callback = 'sync';" +
-                " var afterLen = 0;" +
                 " var stored = null;" +
-                " try { stored = localStorage.getItem('${EtherealFarmSave.PRIMARY}'); afterLen = (stored || '').length; } catch (e) {}" +
+                " try { stored = localStorage.getItem('${EtherealFarmSave.PRIMARY}'); } catch (e) {}" +
                 " if (typeof cap.payload !== 'string' || cap.payload.indexOf('EF') !== 0 || cap.payload !== stored) {" +
-                " return readStored();" +
+                " return persisted('payload-mismatch', info);" +
                 " }" +
-                " var after = readProgress();" +
-                " if (after.start == null || after.ticks == null) return decline('unmeasured', info);" +
                 " $JS_READ" +
                 " return JSON.stringify({ok:true, persistedOnly:false, deferred:false, reason:'', keys:readKeys()," +
-                " progress:after, saveCount:info.saveCount, guardCount:info.guardCount, guardInvoked:info.guardInvoked," +
-                " guardResult:info.guardResult, method:'markers', callback:'sync', primaryBefore:beforeLen, primaryAfter:afterLen});" +
+                " saveCount:info.saveCount, method:'markers', callback:'sync'," +
+                " primaryBefore:beforeLen, primaryAfter:(stored || '').length});" +
                 " } catch (e) { return JSON.stringify({deferred:true, ok:false, reason:'nosave', method:'markers'}); }" +
                 "})()"
 
@@ -883,7 +579,7 @@ class EtherealFarmAdapter : GameAdapter {
                 " var primary = keys['${EtherealFarmSave.PRIMARY}'] || '';" +
                 " if (primary.indexOf('EF') !== 0) return JSON.stringify({ok:false, deferred:true, reason:'nosave'});" +
                 " return JSON.stringify({ok:true, persistedOnly:true, deferred:false, reason:'persisted'," +
-                " keys:keys, callback:'timeout', method:'markers', primaryBefore:primary.length, primaryAfter:primary.length});" +
+                " keys:keys, callback:'timeout', method:'persisted', primaryBefore:primary.length, primaryAfter:primary.length});" +
                 " } catch (e) { return JSON.stringify({ok:false, deferred:true, reason:'nosave'}); }" +
                 "})()"
 
@@ -898,11 +594,11 @@ class EtherealFarmAdapter : GameAdapter {
                 " $JS_READ" +
                 " var keys = readKeys();" +
                 " return JSON.stringify({ok:true, persistedOnly:true, deferred:false, reason:'payload-mismatch'," +
-                " keys:keys, callback:'mismatch', method:'markers'});" +
+                " keys:keys, callback:'mismatch', method:'persisted'});" +
                 " }" +
                 " $JS_READ" +
                 " return JSON.stringify({ok:true, persistedOnly:false, pending:false, deferred:false, reason:''," +
-                " keys:readKeys(), progress:cap.progress || null, callback:'async', method:'markers'," +
+                " keys:readKeys(), callback:'async', method:'markers'," +
                 " primaryAfter:(stored || '').length});" +
                 " } catch (e) { return JSON.stringify({deferred:true, ok:false, reason:'nosave'}); }" +
                 "})()"
@@ -921,16 +617,5 @@ class EtherealFarmAdapter : GameAdapter {
 
         private val JS_BOOTSTRAP =
             "(function(){ return window.__hubStorageBootstrap || ''; })()"
-
-        private val JS_RUNTIME =
-            "(function(){" +
-                " try {" +
-                " $JS_READ" +
-                " var keys = readKeys();" +
-                " keys.prefix = window.localstorageNameHTML || '';" +
-                " keys.title = document.title || '';" +
-                " return JSON.stringify(keys);" +
-                " } catch (e) { return JSON.stringify({error:'storage'}); }" +
-                "})()"
     }
 }

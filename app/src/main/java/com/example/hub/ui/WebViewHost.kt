@@ -179,8 +179,7 @@ fun WebViewHost(
                             if (isSharkUrl(url)) {
                                 view.evaluateJavascript(sharkDocumentStartScript(), null)
                             } else if (isEtherealUrl(url)) {
-                                val hold = documentGate.current().holdWrites
-                                view.evaluateJavascript(EtherealFarmAdapter.bootScript(hold), null)
+                                view.evaluateJavascript(EtherealFarmAdapter.JS_BOOT_OBSERVER, null)
                             }
                         }
 
@@ -379,7 +378,7 @@ private fun navigate(
         }
     } else if (isEtherealUrl(gameUrl)) {
         slot.etherealScript?.let { handler -> runCatching { handler.remove() } }
-        slot.etherealScript = installEtherealDocumentStart(webView, gameUrl, spec.holdWrites)
+        slot.etherealScript = installEtherealDocumentStart(webView, gameUrl)
     }
     slot.layoutAppliedForUrl = null
     slot.appliedPageZoom = -1
@@ -512,14 +511,13 @@ private fun originRules(url: String?): Set<String> {
 internal fun installEtherealDocumentStart(
     webView: WebView,
     url: String?,
-    holdWrites: Boolean,
 ): ScriptHandler? {
     if (!isEtherealUrl(url) || url.isNullOrBlank()) return null
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return null
     val match = Regex("^(https?)://([^/]+)").find(url) ?: return null
     val rules = setOf("${match.groupValues[1]}://${match.groupValues[2]}")
     return runCatching {
-        WebViewCompat.addDocumentStartJavaScript(webView, EtherealFarmAdapter.bootScript(holdWrites), rules)
+        WebViewCompat.addDocumentStartJavaScript(webView, EtherealFarmAdapter.JS_BOOT_OBSERVER, rules)
     }.getOrNull()
 }
 

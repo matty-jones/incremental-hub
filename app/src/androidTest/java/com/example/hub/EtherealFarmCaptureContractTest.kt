@@ -8,23 +8,20 @@ import com.example.hub.games.EtherealFarmAdapter
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.net.URL
-import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Runs the production capture script against a local page. The live site is
- * not loaded except by the separate bundle checksum test.
+ * covered by [EtherealFarmQualificationTest].
  */
 @RunWith(AndroidJUnit4::class)
 class EtherealFarmCaptureContractTest {
     @Test
-    fun manualSaveAutomaticRefusalAndPersistedFallback() {
+    fun uniqueSavePersistedFallbackAndComputingDeferral() {
         ActivityScenario.launch(WebViewProbeActivity::class.java).use { scenario ->
             val webRef = AtomicReference<WebView>()
             scenario.onActivity { activity ->
@@ -39,32 +36,29 @@ class EtherealFarmCaptureContractTest {
                 web.loadDataWithBaseURL(ORIGIN, PAGE, "text/html", "utf-8", null)
             }
             val web = webRef.get()
-            val manual = json(eval(web, EtherealFarmAdapter.jsCapture(manual = true)))
-            assertEquals(true, manual.getBoolean("ok"))
-            assertEquals(false, manual.getBoolean("persistedOnly"))
-            assertEquals("sync", manual.getString("callback"))
-            assertTrue(manual.getJSONObject("keys").getString("ef_state").startsWith("EF"))
-
-            eval(web, "window.\$N = false; window.E.sa = 0; window.E.Ve = 0; window.E.bi = 0; window.E.ci = 0; window.E.wj = 0; window.E.zj = 0; true")
-            val refused = json(eval(web, EtherealFarmAdapter.jsCapture(manual = false)))
-            assertEquals("protected", refused.getString("reason"))
-            assertEquals(false, refused.getBoolean("ok"))
-
-            eval(web, AMBIGUOUS_GUARD)
-            val ambiguous = json(eval(web, EtherealFarmAdapter.jsCapture(manual = false)))
-            assertEquals("predicate-ambiguous", ambiguous.getString("reason"))
+            assertTrue(waitFor(web, "window.localstorageNameHTML === 'ef_state' && typeof TN === 'function'"))
+            val captured = json(eval(web, EtherealFarmAdapter.JS_CAPTURE))
+            assertEquals(captured.toString(), true, captured.getBoolean("ok"))
+            assertEquals(false, captured.getBoolean("persistedOnly"))
+            assertEquals("sync", captured.getString("callback"))
+            assertTrue(captured.getJSONObject("keys").getString("ef_state").startsWith("EF"))
 
             eval(web, DELAYED_SAVE)
-            val pending = json(eval(web, EtherealFarmAdapter.jsCapture(manual = true)))
+            val pending = json(eval(web, EtherealFarmAdapter.JS_CAPTURE))
             assertEquals(true, pending.optBoolean("pending"))
             val completed = json(waitStatus(web))
             assertEquals(false, completed.getBoolean("persistedOnly"))
             assertEquals("async", completed.getString("callback"))
 
-            eval(web, "delete window.SN; localStorage.setItem('ef_state', '$PRIMARY'); true")
-            val persisted = json(eval(web, EtherealFarmAdapter.jsCapture(manual = true)))
-            assertEquals(true, persisted.getBoolean("persistedOnly"))
+            eval(web, "window.TN = function(){}; localStorage.setItem('ef_state', '$PRIMARY'); true")
+            val persisted = json(eval(web, EtherealFarmAdapter.JS_CAPTURE))
+            assertEquals(persisted.toString(), true, persisted.optBoolean("persistedOnly"))
             assertEquals(PRIMARY, persisted.getJSONObject("keys").getString("ef_state"))
+
+            eval(web, COMPUTING)
+            val deferred = json(eval(web, EtherealFarmAdapter.JS_CAPTURE))
+            assertEquals("computing", deferred.getString("reason"))
+            assertEquals(false, deferred.getBoolean("ok"))
 
             val stored = json(eval(web, EtherealFarmAdapter.JS_PERSISTED_READ))
             assertEquals(true, stored.getBoolean("persistedOnly"))
@@ -73,20 +67,12 @@ class EtherealFarmCaptureContractTest {
         }
     }
 
-    @Test
-    fun pinnedBundleStillContainsTheSaveAndGuardMarkers() {
-        val bytes = try {
-            URL("https://lodev.org/etherealfarm/minified.js?v=20261108").readBytes()
-        } catch (error: Exception) {
-            Assume.assumeNoException("bundle download unavailable", error)
-            return
+    private fun waitFor(web: WebView, expression: String): Boolean {
+        repeat(40) {
+            if (unwrap(eval(web, expression)) == "true") return true
+            Thread.sleep(100)
         }
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-            .joinToString("") { "%02x".format(it) }
-        assertEquals(EtherealFarmAdapter.BUNDLE_SHA256, digest)
-        val text = bytes.toString(Charsets.UTF_8)
-        assertEquals(1, count(text, EtherealFarmAdapter.BUNDLE_SAVE))
-        assertEquals(1, count(text, EtherealFarmAdapter.BUNDLE_GUARD))
+        return false
     }
 
     private fun waitStatus(web: WebView): String {
@@ -127,17 +113,6 @@ class EtherealFarmCaptureContractTest {
         return text
     }
 
-    private fun count(text: String, needle: String): Int {
-        var found = 0
-        var from = 0
-        while (true) {
-            val index = text.indexOf(needle, from)
-            if (index < 0) return found
-            found += 1
-            from = index + needle.length
-        }
-    }
-
     companion object {
         private const val ORIGIN = "https://lodev.org/etherealfarm/"
         private const val PRIMARY =
@@ -145,31 +120,29 @@ class EtherealFarmCaptureContractTest {
 
         private val PAGE =
             """
-            <!DOCTYPE html><html><head><title>Ethereal Farm v0.18.5</title></head><body>
+            <!DOCTYPE html><html><head><title>Ethereal Farm v0.18.5b</title></head><body>
             <script>
             window.localstorageNameHTML = 'ef_state';
-            window.Ya = [];
-            window.${'$'}N = false;
-            window.E = {Vc:1700000000, Pk:500, Af:10, D:22, W:0, ci:3, sa:1, Ve:0, bi:0, wj:0, zj:0, paused:false};
             window.m = {Cg:function(){}, getTime:function(){ return 0; }};
-            window.FY = true;
-            window.EY = 0;
+            window.GY = true;
+            window.FY = 0;
             window.hm = 0; window.mm = 0; window.nm = 0;
-            function DN(state, callback) {
+            function EN(state, callback) {
               var payload = '$PRIMARY';
               localStorage.setItem('ef_state', payload);
               callback(payload);
             }
-            ${EtherealFarmAdapter.BUNDLE_SAVE}
-            ${EtherealFarmAdapter.BUNDLE_GUARD}
+            function TN(a){EN(F,function(b){m.Cg(b,hm);if(!GY){var d=m.getTime();if(d>FY+86400){var e=Math.floor(d/86400)%2;e==0&&m.Cg(b,mm);e==1&&m.Cg(b,nm);FY=d}}a&&a(b)})}
+            var F = {};
             </script></body></html>
             """.trimIndent()
 
-        private const val AMBIGUOUS_GUARD =
-            "window.MZ2 = function MZ2(){return \$N?E.zj>0:E.sa>0||E.Ve>0||E.bi>0||E.ci>0||E.wj>0?!0:!1}; true"
-
         private const val DELAYED_SAVE =
-            "window.DN = function(state, callback){ setTimeout(function(){ var payload = '$PRIMARY';" +
+            "window.EN = function(state, callback){ setTimeout(function(){ var payload = '$PRIMARY';" +
                 " localStorage.setItem('ef_state', payload); callback(payload); }, 200); }; true"
+
+        private const val COMPUTING =
+            "var node = document.createElement('div'); node.textContent = 'Computing';" +
+                " node.style.width = '80px'; node.style.height = '24px'; document.body.appendChild(node); true"
     }
 }

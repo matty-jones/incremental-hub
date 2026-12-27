@@ -59,7 +59,7 @@
     ]
   },
   "adapterId": "ethereal-farm-adapter",
-  "adapterVersion": "1.2.0",
+    "adapterVersion": "1.3.0",
   "saveCoverage": {
     "mode": "persisted-only",
     "autosaveIntervalMs": 180000,
@@ -89,7 +89,7 @@
   "compatibility": {
     "minSdkVersion": 30,
     "features": ["MULTI_PROFILE", "WEB_MESSAGE_LISTENER"],
-    "notes": "Live page https://lodev.org/etherealfarm/ loads minified.js?v=20261108. Upstream main 05a2d00e is v0.18.5, numeric version 525445. Saves newer than that are rejected. The game is GPL-3 and is not vendored. Offline progress is the game's own update loop."
+    "notes": "Live page https://lodev.org/etherealfarm/ loads the current remote minified.js. Identification uses origin, ef_state, and game UI, not a versioned title. A structurally valid newer save is preserved opaquely. The game is GPL-3 and is not vendored. Offline progress is the game's own update loop."
   },
   "resourceObservations": [
     {
@@ -100,7 +100,7 @@
     {
       "type": "live-html",
       "url": "https://lodev.org/etherealfarm/",
-      "observed": "The live document sets localstorageNameHTML to ef_state and then loads minified.js. saveNow and state are not page globals. The minified save function is identified by its source and called directly. Automatic capture does not open the settings menu."
+      "observed": "The live document sets localstorageNameHTML to ef_state and then loads minified.js. Capture calls a unique save function only when stable game-logic markers match once. Otherwise Hub reads the persisted keys. Automatic capture does not open the settings menu."
     }
   ]
 }

@@ -5,13 +5,14 @@ import java.math.BigDecimal
 import java.math.BigInteger
 
 /**
- * Order for Ethereal Farm 0.18.5 saves.
+ * Order for Ethereal Farm saves.
  *
  * The header ticks code is only a log bucket of `g_numticks`. Exact order uses
- * `g_starttime` as identity and `g_numticks` plus `g_runtime` as advancement.
- * Tree level and plants can fall, so they are not an order. A same-bucket pair
- * with no exact counters is unavailable, not equal and not a failed restore.
- * Hub does not decode the LZ77 body and does not run a second simulation.
+ * `g_starttime` as identity and `g_numticks` plus `g_runtime` as advancement
+ * when a fingerprint-bound sidecar is present. Tree level and plants can fall,
+ * so they are not an order. A same-bucket pair with no exact counters is
+ * unavailable, not equal and not a failed restore. Hub does not decode the
+ * LZ77 body and does not run a second simulation.
  */
 internal object EtherealFarmProgress {
     const val KEY = "ef_hub_progress"
@@ -43,33 +44,6 @@ internal object EtherealFarmProgress {
         val measured: Boolean
             get() = valid && ticks != null && start != null && start > BigDecimal.ZERO
     }
-
-    data class RuntimeMemory(
-        val start: BigDecimal? = null,
-        val ticks: BigInteger? = null,
-        val runtime: BigDecimal? = null,
-        val tree: BigDecimal? = null,
-        val tree2: BigDecimal? = null,
-        val planted: BigDecimal? = null,
-        val resets: BigDecimal? = null,
-        val paused: Boolean? = null,
-    ) {
-        val measured: Boolean
-            get() = ticks != null && start != null && start > BigDecimal.ZERO
-    }
-
-    data class RuntimeObservation(
-        val saveFound: Boolean,
-        val stateFound: Boolean,
-        val computing: Boolean,
-        val recovery: Boolean,
-        val memory: RuntimeMemory,
-        val primarySha256: String?,
-        val decoded: RuntimeMemory?,
-        val decoderCount: Int,
-        val slots: String = "",
-        val droppedWrites: Int = 0,
-    )
 
     fun ticksCode(ticks: BigInteger): Int {
         if (ticks.signum() < 0) return -1
@@ -139,154 +113,80 @@ internal object EtherealFarmProgress {
     }
 
     /**
-     * Storage observed at document start. Equal or newer bytes are not a load.
-     * [REJECTED] only when the document started empty or the stored primary is
-     * behind the checkpoint. Anything else stays [DEFERRED] until [verifyRuntime].
+     * Ordinary resume evidence. Unavailable counters are not a failed load.
+     * [REJECTED] only for positive failed-load evidence against a progressed
+     * checkpoint: empty boot storage, a missing primary, a fresh header, or
+     * the game's own loading-failed UI.
      */
     fun nativeLoad(
         intendedPayload: String?,
         bootSeen: Boolean,
         hadPrimary: Boolean?,
-        bootPrimary: String?,
         currentPrimary: String?,
-    ): RuntimeVerdict {
-        val intendedPrimary = primaryOf(intendedPayload) ?: undoOf(intendedPayload)
-        if (intendedPrimary == null) return RuntimeVerdict.ACCEPTED
-        if (bootSeen && hadPrimary == false) return RuntimeVerdict.REJECTED
-        val observed = when {
-            bootSeen && !bootPrimary.isNullOrBlank() -> bootPrimary
-            !currentPrimary.isNullOrBlank() -> currentPrimary
-            else -> return RuntimeVerdict.DEFERRED
-        }
-        if (observed == intendedPrimary) return RuntimeVerdict.DEFERRED
-        return when (order(record(observed), record(intendedPayload))) {
-            Relation.BEHIND, Relation.DIFFERENT, Relation.CONTRADICTION, Relation.INVALID ->
-                RuntimeVerdict.REJECTED
-            else -> RuntimeVerdict.DEFERRED
-        }
-    }
-
-    /**
-     * Compares the in-memory game with the save Hub meant to resume.
-     * Storage equality is not acceptance. A missing sidecar is not corruption.
-     */
-    fun verifyRuntime(intendedPayload: String?, observation: RuntimeObservation): RuntimeDecision {
+        loadingFailed: Boolean,
+    ): RuntimeDecision {
         val intendedPrimary = primaryOf(intendedPayload) ?: undoOf(intendedPayload)
         val expected = describe(intendedPayload) ?: headerLabel(intendedPayload)
-        val actual = describeMemory(observation.memory)
         if (intendedPrimary == null) {
-            return decision(RuntimeVerdict.ACCEPTED, "fresh-game", "none", actual, observation)
+            return RuntimeDecision(RuntimeVerdict.ACCEPTED, "fresh-game", "none", currentLabel(currentPrimary), false, "")
         }
-        if (observation.computing || !observation.stateFound || !observation.memory.measured) {
-            val reason = if (observation.computing) "computing" else "unmeasured"
-            return decision(RuntimeVerdict.DEFERRED, reason, expected, actual, observation)
+        if (loadingFailed) {
+            return RuntimeDecision(
+                RuntimeVerdict.REJECTED,
+                "loading-failed",
+                expected,
+                currentLabel(currentPrimary),
+                false,
+                "loadingFailed=true",
+            )
         }
-        val live = toRecord(observation.memory)
         val intended = record(intendedPayload)
-        if (intended.measured) {
-            val relation = order(live, intended)
-            val verdict = verdictFor(relation)
-            return decision(verdict, "sidecar-$relation", expected, actual, observation)
-        }
-        val decoded = observation.decoded
-        if (observation.decoderCount == 1 && decoded != null && decoded.measured) {
-            val relation = order(live, toRecord(decoded))
-            val verdict = verdictFor(relation)
-            return decision(verdict, "decoded-$relation", describeMemory(decoded), actual, observation)
-        }
-        val header = EtherealFarmSave.header(intendedPrimary)
-        val headerTicks = header?.ticksCode ?: -1
-        val progressed = headerTicks > 0
-        if (isFresh(live) && progressed) {
-            return decision(RuntimeVerdict.REJECTED, "fresh-memory", expected, actual, observation)
-        }
-        val liveCode = live.ticks?.let(::ticksCode) ?: live.ticksCode
-        if (progressed && liveCode < headerTicks) {
-            return decision(RuntimeVerdict.REJECTED, "behind-header", expected, actual, observation)
-        }
-        val primarySame = !observation.primarySha256.isNullOrBlank() &&
-            observation.primarySha256 == PayloadDigest.sha256(intendedPrimary)
-        if (header != null && live.measured && !isFresh(live) && !observation.recovery && primarySame &&
-            liveCode >= headerTicks
-        ) {
-            return decision(RuntimeVerdict.ACCEPTED, "legacy", expected, actual, observation)
-        }
-        return decision(RuntimeVerdict.DEFERRED, "legacy-inconclusive", expected, actual, observation)
-    }
-
-    /** A runtime image of [payload], used when a test stands in for the page. */
-    fun matchingObservation(payload: String?): RuntimeObservation {
-        val primary = primaryOf(payload) ?: undoOf(payload)
-        val seen = record(payload)
-        val memory = when {
-            seen.measured -> RuntimeMemory(
-                start = seen.start,
-                ticks = seen.ticks,
-                runtime = seen.runtime,
-                tree = seen.tree,
-                tree2 = seen.tree2,
-                planted = seen.planted,
-                resets = seen.resets,
-                paused = seen.paused,
+        val progressed = intended.valid && (intended.ticksCode > 0 || intended.measured)
+        if (bootSeen && hadPrimary == false && progressed) {
+            return RuntimeDecision(
+                RuntimeVerdict.REJECTED,
+                "empty-boot",
+                expected,
+                "absent",
+                false,
+                "hadPrimary=false",
             )
-            primary != null && seen.valid && seen.ticksCode > 0 -> RuntimeMemory(
-                start = BigDecimal.ONE,
-                ticks = ticksForCode(seen.ticksCode),
-                runtime = BigDecimal.ONE,
-                tree = BigDecimal.ONE,
-                tree2 = BigDecimal.ZERO,
-                planted = BigDecimal.ONE,
-                resets = BigDecimal.ZERO,
-                paused = false,
-            )
-            else -> RuntimeMemory()
         }
-        return RuntimeObservation(
-            saveFound = true,
-            stateFound = memory.measured,
-            computing = false,
-            recovery = false,
-            memory = memory,
-            primarySha256 = primary?.let(PayloadDigest::sha256),
-            decoded = null,
-            decoderCount = 0,
+        if (currentPrimary.isNullOrBlank()) {
+            if (progressed) {
+                return RuntimeDecision(
+                    RuntimeVerdict.REJECTED,
+                    "missing-primary",
+                    expected,
+                    "absent",
+                    false,
+                    "",
+                )
+            }
+            return RuntimeDecision(RuntimeVerdict.ACCEPTED, "no-primary", expected, "absent", false, "")
+        }
+        val live = record(currentPrimary)
+        if (progressed && live.valid && live.ticksCode == 0 && !live.measured) {
+            return RuntimeDecision(
+                RuntimeVerdict.REJECTED,
+                "fresh-primary",
+                expected,
+                currentLabel(currentPrimary),
+                false,
+                "",
+            )
+        }
+        return RuntimeDecision(
+            RuntimeVerdict.ACCEPTED,
+            "storage",
+            expected,
+            currentLabel(currentPrimary),
+            false,
+            "ticks=${live.ticksCode}",
         )
     }
 
-    fun ticksForCode(code: Int): BigInteger {
-        if (code <= 0) return BigInteger.ZERO
-        val shifted = BigInteger.ONE.shiftLeft(code)
-        return shifted.subtract(BigInteger.ONE).multiply(BigInteger.valueOf(100))
-    }
-
     internal fun intendedPrimary(payload: String?): String? = primaryOf(payload) ?: undoOf(payload)
-
-    /**
-     * Null means a fresh save may be stored. Manual capture does not consult
-     * the automatic-save predicate. A missing or ambiguous predicate is not
-     * the same as the game refusing to save.
-     */
-    fun captureBlock(
-        computing: Boolean,
-        dialogListKnown: Boolean,
-        dialogUnsafe: Boolean,
-        saveFunctions: Int,
-        manual: Boolean,
-        predicateCount: Int,
-        predicateValue: Boolean?,
-        predicateThrew: Boolean,
-        measured: Boolean,
-    ): String? = when {
-        computing -> "computing"
-        !dialogListKnown || dialogUnsafe -> "dialog"
-        saveFunctions != 1 -> "nosave"
-        !manual && predicateThrew -> "predicate-error"
-        !manual && predicateCount == 0 -> "predicate-missing"
-        !manual && predicateCount != 1 -> "predicate-ambiguous"
-        !manual && predicateValue != true -> "protected"
-        !measured -> "unmeasured"
-        else -> null
-    }
 
     private fun headerLabel(payload: String?): String {
         val primary = primaryOf(payload) ?: undoOf(payload) ?: return "none"
@@ -294,47 +194,10 @@ internal object EtherealFarmProgress {
         return "version=${header.version} ticks=${header.ticksCode}"
     }
 
-    private fun describeMemory(memory: RuntimeMemory): String {
-        if (!memory.measured) return "unmeasured"
-        return "gameTicks=${memory.ticks} runtime=${memory.runtime} tree=${memory.tree} " +
-            "ethereal=${memory.tree2} planted=${memory.planted} identity=${memory.start}"
-    }
-
-    private fun toRecord(memory: RuntimeMemory): Record {
-        val ticks = memory.ticks
-        return Record(
-            valid = memory.measured,
-            ticksCode = ticks?.let(::ticksCode) ?: 0,
-            start = memory.start,
-            ticks = ticks,
-            runtime = memory.runtime,
-            tree = memory.tree,
-            tree2 = memory.tree2,
-            planted = memory.planted,
-            resets = memory.resets,
-            paused = memory.paused,
-        )
-    }
-
-    private fun verdictFor(relation: Relation): RuntimeVerdict = when (relation) {
-        Relation.AHEAD, Relation.SAME -> RuntimeVerdict.ACCEPTED
-        Relation.BEHIND, Relation.DIFFERENT, Relation.CONTRADICTION, Relation.INVALID ->
-            RuntimeVerdict.REJECTED
-        Relation.UNAVAILABLE -> RuntimeVerdict.DEFERRED
-    }
-
-    private fun decision(
-        verdict: RuntimeVerdict,
-        reason: String,
-        expected: String,
-        actual: String,
-        observation: RuntimeObservation,
-    ): RuntimeDecision {
-        val evidence = "saveFound=${observation.saveFound} stateFound=${observation.stateFound} " +
-            "computing=${observation.computing} recovery=${observation.recovery} " +
-            "decoderCount=${observation.decoderCount} dropped=${observation.droppedWrites} " +
-            "primary=${observation.primarySha256 ?: "none"} slots=${observation.slots}"
-        return RuntimeDecision(verdict, reason, expected, actual, observation.computing, evidence)
+    private fun currentLabel(primary: String?): String {
+        if (primary.isNullOrBlank()) return "absent"
+        val header = EtherealFarmSave.header(primary) ?: return "unrecognised"
+        return "version=${header.version} ticks=${header.ticksCode}"
     }
 
     private fun order(candidate: Record, reference: Record): Relation {
