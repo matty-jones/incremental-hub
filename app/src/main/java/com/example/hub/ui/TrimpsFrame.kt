@@ -1,10 +1,5 @@
 package com.example.hub.ui
 
-import android.content.pm.ActivityInfo
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import com.example.hub.ui.theme.HubWideWidth
 
 /**
@@ -38,20 +33,3 @@ internal object TrimpsFrame {
 /** Cover versus inner panel. Width changes when the cover rotates; this does not. */
 internal fun isCoverPosture(smallestScreenWidthDp: Int): Boolean =
     smallestScreenWidthDp < HubWideWidth.value.toInt()
-
-@Composable
-internal fun TrimpsCoverOrientation(gameId: String) {
-    val context = LocalContext.current
-    val smallestWidth = LocalConfiguration.current.smallestScreenWidthDp
-    DisposableEffect(gameId, smallestWidth) {
-        val activity = context.findActivity()
-        activity?.requestedOrientation = if (TrimpsFrame.requestsLandscape(gameId, smallestWidth)) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-        onDispose {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-    }
-}

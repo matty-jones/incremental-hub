@@ -1242,21 +1242,16 @@ class SessionController(
         val milestoneAge = if (milestoneAgeOverride >= 0) milestoneAgeOverride else now - milestoneAt
         val stalled = observation == NavigationObservation.DOCUMENT_LOADING &&
             milestoneAge >= NavigationWatch.READY_BUDGET_MS
-        val broken = scriptFailed &&
-            observation != NavigationObservation.PLAYABLE &&
-            observation != NavigationObservation.NATIVE_OFFLINE_COMPUTING
+        // A page can recover from either a resource or an execution error.
+        // Native readiness and the existing bounded budgets decide the outcome.
         when (observation) {
             NavigationObservation.PLAYABLE -> if (openStep == OpenStep.LOAD_GAME) enterPlayableFromWatch()
             NavigationObservation.NATIVE_OFFLINE_COMPUTING, NavigationObservation.RENDERER_FAILED -> Unit
             NavigationObservation.DOCUMENT_LOADING -> {
-                if (broken && navigationRetries < 1 && canRetryNavigation()) {
-                    retryNavigation("script-error")
-                } else if (broken) {
-                    failNavigation(observation, scriptFailed = true)
-                } else if (stalled && navigationRetries < 1 && canRetryNavigation()) {
-                    retryNavigation("no-progress")
+                if (stalled && navigationRetries < 1 && canRetryNavigation()) {
+                    retryNavigation(if (scriptFailed) "script-error" else "no-progress")
                 } else if (stalled) {
-                    failNavigation(observation)
+                    failNavigation(observation, scriptFailed = scriptFailed)
                 }
             }
             else -> {
@@ -1265,19 +1260,11 @@ class SessionController(
                 } else {
                     NavigationWatch.PENDING_BUDGET_MS
                 }
-                if (broken && navigationRetries < 1 && canRetryNavigation()) {
-                    retryNavigation("script-error")
-                    return
-                }
-                if (broken) {
-                    failNavigation(observation, scriptFailed = true)
-                    return
-                }
                 if (elapsedMs < budget) return
                 if (NavigationWatch.canReload(observation) && navigationRetries < 1 && canRetryNavigation()) {
-                    retryNavigation("uncommitted")
+                    retryNavigation(if (scriptFailed) "script-error" else "uncommitted")
                 } else {
-                    failNavigation(observation)
+                    failNavigation(observation, scriptFailed = scriptFailed)
                 }
             }
         }
@@ -1953,6 +1940,14 @@ class SessionController(
             outcome !is PeekOutcome.Failed &&
             liveSummary.standing != SaveStanding.INVALID &&
             storedSummary.standing != SaveStanding.INVALID
+        val sbdAdapter = work.adapter as? com.example.hub.games.SiliconBerylliumDeusAdapter
+        val sbdUnmeasured = work.gameId == "silicon-beryllium-deus" &&
+            milestone == ProgressionClass.UNORDERED &&
+            comparison == SaveComparison.INCONCLUSIVE &&
+            outcome !is PeekOutcome.Failed &&
+            liveSummary.standing != SaveStanding.INVALID &&
+            storedSummary.standing != SaveStanding.INVALID &&
+            sbdAdapter?.sameSeed(livePayload, stored) == true
         val sharkResume = work.gameId == "shark-incremental" &&
             (
                 milestone == ProgressionClass.EQUAL ||
@@ -1967,6 +1962,7 @@ class SessionController(
                 sharkResume
             } else {
                 etherealUnmeasured ||
+                    sbdUnmeasured ||
                     shouldResumeLive(comparison) ||
                     milestone == ProgressionClass.EQUAL ||
                     milestone == ProgressionClass.ADVANCED
@@ -1988,7 +1984,7 @@ class SessionController(
         val backupReady = (snapshotDao?.countPinned(work.gameId, SnapshotReasons.DIAGNOSTIC_BACKUP) ?: 0) > 0
         val liveNonEmpty = !livePayload.isNullOrBlank()
         val etherealConflict = work.gameId == "ethereal-farm" && classifierRejects
-        val ambiguous = liveNonEmpty && !sharkUnordered && !etherealUnmeasured && !etherealConflict &&
+        val ambiguous = liveNonEmpty && !sharkUnordered && !etherealUnmeasured && !sbdUnmeasured && !etherealConflict &&
             (
                 comparison == SaveComparison.INCONCLUSIVE ||
                     milestone == ProgressionClass.INCOMPARABLE ||
@@ -2009,6 +2005,9 @@ class SessionController(
         val note = when {
             shouldPlay && etherealUnmeasured ->
                 "Hub cannot measure which Ethereal Farm copy has more progress, " +
+                    "so the game was opened and the saved copy was kept."
+            shouldPlay && sbdUnmeasured ->
+                "Hub cannot order this Silicon Beryllium Deus save, " +
                     "so the game was opened and the saved copy was kept."
             shouldPlay && milestone == ProgressionClass.UNORDERED ->
                 "Hub cannot order this save, so it was opened without replacing the protected copy."
@@ -3800,9 +3799,14 @@ class SessionController(
                     "capture",
                     "persisted-only verdict=$verdict bytes=${payload.length} sha256=${PayloadDigest.sha256(payload)}",
                 )
+                val sbdSameWorld = gameId == "silicon-beryllium-deus" &&
+                    verdict == ProgressionClass.UNORDERED &&
+                    (adapter as? com.example.hub.games.SiliconBerylliumDeusAdapter)
+                        ?.sameSeed(payload, pointer) == true
                 val keep = verdict == ProgressionClass.ADVANCED ||
                     verdict == ProgressionClass.EQUAL ||
-                    verdict == ProgressionClass.RESET_APPROVED
+                    verdict == ProgressionClass.RESET_APPROVED ||
+                    sbdSameWorld
                 if (!keep) {
                     if (_sessionError.value?.startsWith("Capture deferred") == true) {
                         _sessionError.value = null

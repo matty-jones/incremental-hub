@@ -80,6 +80,8 @@ TEMP/
 
 server/.venv/
 server/db/*.db
+server/db/*.db-*
+server/backups/
 server/apks/*.apk
 server/apks/version.json
 PROGRESS.md

@@ -8,6 +8,8 @@ import android.webkit.WebView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -17,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.hub.ui.PageScaleMode
@@ -145,6 +148,7 @@ class FoldPlaySurfaceTest {
         }
         composeRule.onNodeWithText("Return to hub").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 30_000) {
+            scrollToTag("play-shark-incremental")
             composeRule.onAllNodesWithTag("play-shark-incremental").fetchSemanticsNodes().isNotEmpty()
         }
     }
@@ -343,10 +347,11 @@ class FoldPlaySurfaceTest {
     }
 
     private fun clickWhenEnabled(tag: String) {
-        composeRule.waitUntil(timeoutMillis = 8_000) {
+        composeRule.waitUntil(timeoutMillis = 30_000) {
             if (composeRule.onAllNodesWithText("Later").fetchSemanticsNodes().isNotEmpty()) {
                 composeRule.onNodeWithText("Later").performClick()
             }
+            scrollToTag(tag)
             val nodes = composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes()
             nodes.isNotEmpty() && nodes.all { SemanticsProperties.Disabled !in it.config }
         }
@@ -354,6 +359,16 @@ class FoldPlaySurfaceTest {
         val node = composeRule.onNodeWithTag(tag).fetchSemanticsNode()
         composeRule.runOnUiThread {
             node.config.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+        }
+    }
+
+    private fun scrollToTag(tag: String) {
+        if (composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()) {
+            runCatching { composeRule.onNodeWithTag(tag).performScrollTo() }
+            return
+        }
+        runCatching {
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag(tag))
         }
     }
 

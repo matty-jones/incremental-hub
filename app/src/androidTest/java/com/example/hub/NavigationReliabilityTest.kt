@@ -235,7 +235,7 @@ class NavigationReliabilityTest {
     }
 
     @Test
-    fun failedScriptIsVisibleToTheProductionProbe() {
+    fun failedOptionalResourceIsVisibleButTheDocumentCanBecomeReady() {
         val launch = "https://lodev.org/etherealfarm/"
         ActivityScenario.launch(WebViewProbeActivity::class.java).use { scenario ->
             val webRef = AtomicReference<WebView>()
@@ -283,7 +283,13 @@ class NavigationReliabilityTest {
             }
             assertTrue(finished.await(10, TimeUnit.SECONDS))
             val raw = unwrap(eval(webRef.get(), NavigationWatch.PROBE))
-            assertTrue(NavigationWatch.scriptFailed(raw) || JSONObject(raw).optJSONArray("errors")?.length() ?: 0 > 0)
+            val details = JSONObject(raw)
+            assertTrue((details.optJSONArray("resourceErrors")?.length() ?: 0) > 0)
+            assertFalse(NavigationWatch.scriptFailed(raw))
+            waitUntil {
+                unwrap(eval(webRef.get(), "(function(){return String(!!document.getElementById('settings_button'));})()")) == "true"
+            }
+            assertFalse(NavigationWatch.scriptFailed(unwrap(eval(webRef.get(), NavigationWatch.PROBE))))
             scenario.onActivity { webRef.get().destroy() }
         }
     }
@@ -349,6 +355,8 @@ class NavigationReliabilityTest {
                 "<script src=\"hold.js\"></script></body></html>"
         private const val BROKEN_PAGE =
             "<!DOCTYPE html><html><head><title>Ethereal Farm v0.18.5</title></head>" +
-                "<body><script src=\"missing.js\"></script></body></html>"
+                "<body><script src=\"missing.js\"></script>" +
+                "<script>setTimeout(function(){var b=document.createElement('div');b.id='settings_button';" +
+                "b.style.width='30px';b.style.height='30px';document.body.appendChild(b);},2500);</script></body></html>"
     }
 }

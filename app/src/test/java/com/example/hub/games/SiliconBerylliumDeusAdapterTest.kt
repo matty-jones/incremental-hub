@@ -49,6 +49,19 @@ class SiliconBerylliumDeusAdapterTest {
     }
 
     @Test
+    fun nativeMetadataWithoutChunksIsNotAnEmptyDatabase() {
+        val metadataOnly = unpacked(seed = 11.0, mined = 0.0, stage = 0, records = 0)
+            .replace("introSeen\":false", "introSeen\":true")
+        val payload = envelope(metadataOnly)
+        assertEquals(SaveStanding.PROGRESSED, adapter.summarize(payload).standing)
+        assertTrue(adapter.summarize(payload).detail.contains("records=0 introSeen=true"))
+        assertEquals(SaveStanding.ABSENT, adapter.summarize(null).standing)
+        assertEquals(SaveStanding.INVALID, adapter.summarize("""{"format":"sibede-save","version":1,"schema":7,"meta":{},"records":[]}""").standing)
+        assertEquals(SaveComparison.LIVE_MISSING, adapter.compare(null, payload))
+        assertEquals(SaveComparison.MATCH, adapter.compare(payload, payload))
+    }
+
+    @Test
     fun envelopeKeepsSettingsAndDoesNotRankUnequalSaves() = runBlocking {
         val fresh = envelope(unpacked(seed = 3.0, mined = 0.0, stage = 0, records = 0))
         val played = envelope(unpacked(seed = 3.0, mined = 9.0, stage = 2, records = 2), settings = """{"volume":0.2}""")
@@ -59,6 +72,8 @@ class SiliconBerylliumDeusAdapterTest {
         assertEquals(SaveStanding.PROGRESSED, adapter.summarize(played).standing)
         assertEquals(SaveComparison.MATCH, adapter.compare(played, played))
         assertEquals(SaveComparison.INCONCLUSIVE, adapter.compare(played, other))
+        assertTrue(adapter.sameSeed(played, envelope(unpacked(seed = 3.0, mined = 1.0, stage = 1, records = 1))))
+        assertFalse(adapter.sameSeed(played, other))
         assertEquals(ProgressionClass.REGRESSED, adapter.classifyProgress(fresh, played))
         assertEquals(ProgressionClass.UNORDERED, adapter.classifyProgress(played, other))
         val decoded = SaveEnvelope.decode(played, adapter.envelopePolicy()) as EnvelopeDecode.Ok
@@ -97,9 +112,23 @@ class SiliconBerylliumDeusAdapterTest {
         assertTrue(script.contains(SiliconBerylliumDeusLayout.MARKER))
         assertTrue(script.contains("__hubSbdInput"))
         assertTrue(script.contains("touchstart"))
+        assertTrue(script.contains("document.addEventListener('touchmove'"))
+        assertTrue(script.contains("document.addEventListener('touchend'"))
+        assertTrue(script.contains("document.addEventListener('touchcancel'"))
+        assertTrue(script.contains("visibilitychange"))
+        assertTrue(script.contains("pagehide"))
+        assertTrue(script.contains("__hubSbdRetry"))
+        assertTrue(script.contains("isTrusted"))
+        assertTrue(script.contains("fitCanvas"))
+        assertTrue(script.contains("innerWidth"))
+        assertTrue(script.contains("clientWidth"))
+        assertTrue(script.contains("clientHeight"))
+        assertTrue(script.contains("transform = 'none'"))
+        assertTrue(script.contains("buttons: buttons"))
         assertFalse(script.contains("localStorage"))
         assertFalse(script.contains("indexedDB"))
         assertFalse(script.contains("location.reload"))
+        assertTrue(SiliconBerylliumDeusLayout.cancelGestureScript().contains(SiliconBerylliumDeusLayout.CANCEL_MARKER))
         assertTrue(isSbdUrl(SiliconBerylliumDeusSave.LAUNCH_URL))
         assertFalse(wantsDocumentLayout(SiliconBerylliumDeusSave.LAUNCH_URL))
     }

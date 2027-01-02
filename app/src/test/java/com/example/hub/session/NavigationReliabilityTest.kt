@@ -117,6 +117,15 @@ class NavigationReliabilityTest {
     }
 
     @Test
+    fun optionalResourceErrorsAreNotExecutionErrors() {
+        val probe = """{"errors":[""],"resourceErrors":["SCRIPT","LINK"],"scripts":[{"outcome":"error","tag":"script"}],"resources":[{"status":404},{"status":503}]}"""
+        assertTrue(!NavigationWatch.scriptFailed(probe))
+        assertTrue(NavigationWatch.summarise(probe, 1, "value", true).contains("resourceErrors=2"))
+        assertTrue(NavigationWatch.scriptFailed("""{"errors":["","ReferenceError: x"]}"""))
+        assertTrue(NavigationWatch.scriptFailed("""{"rejections":["Error: initialisation failed"]}"""))
+    }
+
+    @Test
     fun finishBeforeStartStaysWithThePreviousSameUrlClaim() {
         val game = "https://lodev.org/etherealfarm/"
         val first = NavClaim(

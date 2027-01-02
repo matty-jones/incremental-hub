@@ -102,6 +102,7 @@ class SiliconBerylliumDeusAdapter : GameAdapter {
             else -> SaveStanding.PROGRESSED
         }
         val detail = "schema=${parsed.schema} version=${parsed.version} records=${parsed.recordCount}" +
+            " introSeen=${parsed.introSeen}" +
             if (parsed.newerThanObserved) " newer=opaque" else ""
         return SaveSummary(standing, parsed.schema, detail, payload.length)
     }
@@ -131,6 +132,12 @@ class SiliconBerylliumDeusAdapter : GameAdapter {
             return ProgressionClass.REGRESSED
         }
         return ProgressionClass.UNORDERED
+    }
+
+    fun sameSeed(livePayload: String?, storedPayload: String?): Boolean {
+        val live = primaryParsed(livePayload) ?: return false
+        val stored = primaryParsed(storedPayload) ?: return false
+        return live.seed == stored.seed
     }
 
     override fun chooseStored(candidates: List<String>): String? {

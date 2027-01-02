@@ -3,6 +3,7 @@ package com.example.hub.ui
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
@@ -24,6 +25,7 @@ import com.example.hub.games.DocumentLayout
 import com.example.hub.games.EtherealFarmAdapter
 import com.example.hub.games.SharkLayout
 import com.example.hub.games.SiliconBerylliumDeusLayout
+import com.example.hub.games.SiliconBerylliumDeusSave
 import com.example.hub.games.TrimpsLayout
 import com.example.hub.games.unwrapJsResult
 import com.example.hub.session.DiagnosticSeverity
@@ -96,6 +98,10 @@ fun WebViewHost(
             if (retained != null) {
                 (retained.context as? MutableContextWrapper)?.baseContext = ctx
                 ensureLayoutListener(retained)
+                if (isSbdUrl(launchUrl) || gameId == SiliconBerylliumDeusSave.GAME_ID) {
+                    prepareSbdViewport(retained)
+                }
+                bindSbdTouch(retained, gameId, launchUrl)
                 Log.d(TAG, "WebViewHost: reattaching retained WebView gameId=$gameId")
                 onResourceDiagnostic(
                     DiagnosticSeverity.INFO,
@@ -114,6 +120,8 @@ fun WebViewHost(
                     } else if (launchUrl?.contains("trimps.github.io") == true) {
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
+                    } else if (isSbdUrl(launchUrl)) {
+                        prepareSbdViewport(this)
                     }
                     val slot = Slot(
                         profileName = null,
@@ -133,6 +141,7 @@ fun WebViewHost(
                     tag = slot
                     bindLayoutBridge(this, slot)
                     ensureLayoutListener(this)
+                    bindSbdTouch(this, gameId, launchUrl)
                     webChromeClient = object : WebChromeClient() {
                         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             val message = consoleMessage?.message() ?: return true
@@ -284,6 +293,10 @@ fun WebViewHost(
             ensureLayoutListener(webView)
             slot.gameId = gameId
             bindLayoutBridge(webView, slot)
+            if (isSbdUrl(launchUrl) || gameId == SiliconBerylliumDeusSave.GAME_ID) {
+                prepareSbdViewport(webView)
+            }
+            bindSbdTouch(webView, gameId, launchUrl)
             slot.textZoomPercent = textZoomPercent
             slot.pageZoomPercent = pageZoomPercent
             slot.mode = pageScaleMode
@@ -372,6 +385,9 @@ private fun navigate(
         return
     }
     val gameUrl = spec.gameUrl.ifBlank { fallbackUrl }
+    if (isSbdUrl(gameUrl)) {
+        prepareSbdViewport(webView)
+    }
     if (isSharkUrl(gameUrl)) {
         prepareSharkViewport(webView)
         if (!slot.documentStartInstalled) {
@@ -465,6 +481,10 @@ private fun ensureLayoutListener(webView: WebView) {
             current.unlockPosted = false
             current.gaveUpWidth = -1
             current.gaveUpHeight = -1
+            val live = view as? WebView
+            if (live != null && isSbdUrl(live.url)) {
+                live.evaluateJavascript(SiliconBerylliumDeusLayout.cancelGestureScript(), null)
+            }
         }
         Log.d(TAG, "WebViewHost: size ${width}x$height; reconciling presentation without reload")
         current.onTrace?.invoke(
@@ -481,6 +501,24 @@ internal fun isSharkUrl(url: String?): Boolean = url?.contains("shark-incrementa
 internal fun isEtherealUrl(url: String?): Boolean = url?.contains("etherealfarm") == true
 
 internal fun isSbdUrl(url: String?): Boolean = url?.contains("siliconBerylliumDeus") == true
+
+internal fun bindSbdTouch(webView: WebView, gameId: String, launchUrl: String?) {
+    if (gameId != SiliconBerylliumDeusSave.GAME_ID &&
+        !isSbdUrl(launchUrl) &&
+        !isSbdUrl(webView.url)
+    ) {
+        return
+    }
+    webView.setOnTouchListener { view, event ->
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                view.parent?.requestDisallowInterceptTouchEvent(true)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                view.parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        false
+    }
+}
 
 private fun installNavigationObserver(
     webView: WebView,
@@ -528,6 +566,11 @@ internal fun installEtherealDocumentStart(
 internal fun prepareSharkViewport(webView: WebView) {
     webView.settings.useWideViewPort = true
     webView.settings.loadWithOverviewMode = false
+}
+
+internal fun prepareSbdViewport(webView: WebView) {
+    webView.settings.useWideViewPort = true
+    webView.settings.loadWithOverviewMode = true
 }
 
 /** Origin rules for [sharkDocumentStartScript]. Empty when [url] is not Shark. */
@@ -703,7 +746,15 @@ private fun reconcilePresentation(webView: WebView, slot: Slot) {
     if (flush || slot.layoutAppliedForUrl != url) {
         if (isSharkUrl(url)) webView.evaluateJavascript(SharkLayout.injectionScript(), null)
         if (url.contains("trimps.github.io")) webView.evaluateJavascript(TrimpsLayout.injectionScript(), null)
-        if (isSbdUrl(url)) webView.evaluateJavascript(SiliconBerylliumDeusLayout.injectionScript(), null)
+        if (isSbdUrl(url)) {
+            val layoutUrl = url
+            webView.evaluateJavascript(SiliconBerylliumDeusLayout.injectionScript()) { raw ->
+                val current = runCatching { webView.url }.getOrNull()
+                if (unwrapJsResult(raw) == SiliconBerylliumDeusLayout.MARKER && current == layoutUrl) {
+                    slot.layoutAppliedForUrl = layoutUrl
+                }
+            }
+        }
         if (wantsDocumentLayout(url)) {
             val layoutUrl = url
             val metrics = if (isSharkUrl(url)) SharkLayout.STABLE_METRICS else ""

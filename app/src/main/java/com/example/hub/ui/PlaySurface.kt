@@ -89,7 +89,7 @@ fun PlaySurface(
     val trimpsInset = with(LocalDensity.current) {
         TrimpsFrame.bottomInsetPx(gameId, smallestWidth).toDp()
     }
-    TrimpsCoverOrientation(gameId)
+    PlayOrientationLock(gameId)
     val zoom = displayPrefs.forPosture(folded)
     val pageScaleMode = pageScaleModeFor(gameId, displayPrefs.pageScaleMode)
     val scope = rememberCoroutineScope()

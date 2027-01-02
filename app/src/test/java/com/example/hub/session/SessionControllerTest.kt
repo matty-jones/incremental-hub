@@ -4338,7 +4338,7 @@ class SessionControllerTest {
     }
 
     @Test
-    fun etherealScriptErrorRetriesOnceThenFailsWithoutASecondRetry() = runTest {
+    fun etherealScriptErrorWaitsForReadinessBudgetThenRetriesOnce() = runTest {
         val stored = etherealMeasured("500", "100")
         dao.upsert(etherealInstance(stored))
         val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
@@ -4351,22 +4351,58 @@ class SessionControllerTest {
             scriptFailed = true,
         )
         assertEquals(SessionState.Opening, session.state.value)
+        assertFalse(session.navigationStatus.value.contains("Trying once more"))
+        session.applyNavigationObservationForTest(
+            NavigationObservation.DOCUMENT_LOADING,
+            elapsedMs = 31_000L,
+            milestoneAgeMs = 31_000L,
+            scriptFailed = true,
+        )
+        assertEquals(SessionState.Opening, session.state.value)
         assertTrue(session.navigationStatus.value.contains("Trying once more"))
         assertTrue(session.archivedReport.value!!.contains("retryReason=script-error"))
         session.applyNavigationObservationForTest(
             NavigationObservation.DOCUMENT_LOADING,
-            elapsedMs = 2_000L,
-            milestoneAgeMs = 500L,
+            elapsedMs = 31_000L,
+            milestoneAgeMs = 31_000L,
             scriptFailed = true,
         )
         assertEquals(SessionState.RecoveryRequired, session.state.value)
-        assertTrue(session.diagnostic.value!!.note.contains("script on the game page failed"))
+        assertTrue(session.diagnostic.value!!.note.contains("JavaScript error"))
         assertFalse(session.navigationStatus.value.contains("Trying once more"))
         val reports = java.io.File(
             ApplicationProvider.getApplicationContext<android.content.Context>().filesDir,
             "hub-diagnostics",
         ).listFiles()?.map { it.readText() }.orEmpty()
         assertTrue(reports.any { it.contains("retryReason=script-error") })
+        assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
+        session.forceCloseForTest()
+    }
+
+    @Test
+    fun optionalResourceFailureDoesNotTerminateOpeningBeforeReady() = runTest {
+        val stored = etherealMeasured("500", "100")
+        dao.upsert(etherealInstance(stored))
+        val session = etherealSession(peek = { _, _ -> PeekOutcome.Value(stored) })
+        session.open("ethereal-farm")
+        finishEthereal(session, times = 1)
+        val probe = """{"errors":[""],"resourceErrors":["SCRIPT"],"scripts":[{"outcome":"error","tag":"script"}],"resources":[{"status":404}]}"""
+        assertFalse(NavigationWatch.scriptFailed(probe))
+        session.applyNavigationObservationForTest(
+            NavigationObservation.GAME_LOADED_NOT_READY,
+            elapsedMs = 1_978L,
+            scriptFailed = NavigationWatch.scriptFailed(probe),
+        )
+        assertEquals(SessionState.Opening, session.state.value)
+        // Even a real execution error may be recoverable before the budget expires.
+        session.applyNavigationObservationForTest(
+            NavigationObservation.GAME_LOADED_NOT_READY,
+            elapsedMs = 5_000L,
+            scriptFailed = true,
+        )
+        assertEquals(SessionState.Opening, session.state.value)
+        session.applyNavigationObservationForTest(NavigationObservation.PLAYABLE, 6_000L)
+        assertEquals(SessionState.Playing, session.state.value)
         assertEquals(stored, dao.get("ethereal-farm")!!.snapshotPayload)
         session.forceCloseForTest()
     }

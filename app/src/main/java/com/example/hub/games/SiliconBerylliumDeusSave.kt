@@ -60,7 +60,7 @@ object SiliconBerylliumDeusSave {
     }
 
     fun fresh(parsed: Parsed): Boolean =
-        parsed.mined <= 0.0 && parsed.stage <= 0 && parsed.recordCount == 0
+        parsed.mined <= 0.0 && parsed.stage <= 0 && parsed.recordCount == 0 && !parsed.introSeen
 
     fun encodeExport(unpackedJson: String): ByteArray {
         val bytes = unpackedJson.toByteArray(Charsets.UTF_8)

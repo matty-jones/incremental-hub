@@ -38,7 +38,7 @@ object NavigationWatch {
         return "(function(){" +
             "window.__hubNav={id:$navigationId,token:'$safe'};" +
             "if(window.__hubObs)return;" +
-            "var obs={dcl:false,load:false,errors:[],rejections:[],scripts:[]};" +
+            "var obs={dcl:false,load:false,errors:[],resourceErrors:[],rejections:[],scripts:[]};" +
             "window.__hubObs=obs;" +
             "function clip(value){" +
             "var text='';" +
@@ -49,8 +49,11 @@ object NavigationWatch {
             "document.addEventListener('DOMContentLoaded',function(){obs.dcl=true;},true);" +
             "window.addEventListener('load',function(){obs.load=true;},true);" +
             "window.addEventListener('error',function(e){" +
-            "if(obs.errors.length>=6)return;" +
-            "obs.errors.push(clip(e&&e.message));" +
+            "if(e instanceof ErrorEvent && e.target===window){" +
+            "if(obs.errors.length<6)obs.errors.push(clip(e.message));" +
+            "}else if(obs.resourceErrors.length<8){" +
+            "obs.resourceErrors.push(clip(e&&e.target&&e.target.tagName||'resource'));" +
+            "}" +
             "},true);" +
             "window.addEventListener('unhandledrejection',function(e){" +
             "if(obs.rejections.length>=4)return;" +
@@ -144,7 +147,8 @@ object NavigationWatch {
             " return JSON.stringify({marker:marker,href:href,title:title,ready:ready,computing:computing," +
             " children:children,navId:nav.id||0,token:String(nav.token||''),visibility:visibility," +
             " prefix:prefix,button:button,render:render,dcl:!!obs.dcl,load:!!obs.load," +
-            " errors:obs.errors||[],rejections:obs.rejections||[],scripts:obs.scripts||[]," +
+            " errors:obs.errors||[],resourceErrors:obs.resourceErrors||[]," +
+            " rejections:obs.rejections||[],scripts:obs.scripts||[]," +
             " timing:timing,resources:resources});" +
             " } catch (e) { return JSON.stringify({error:'unavailable'}); }" +
             "})()"
@@ -200,19 +204,17 @@ object NavigationWatch {
         ).joinToString("|")
     }
 
-    /** A script or window error before any visible game surface. */
+    /** Execution-error evidence, not a readiness verdict. Resource failures are diagnostic only. */
     fun scriptFailed(raw: String?): Boolean {
         val json = parse(raw) ?: return false
         if (json.optBoolean("computing") || json.optBoolean("button") || json.optInt("render") > 0) return false
-        val errors = json.optJSONArray("errors")
-        if (errors != null && errors.length() > 0 && errors.optString(0) != "omitted") return true
-        if (scriptOutcomes(json).contains("error")) return true
-        val resources = json.optJSONArray("resources") ?: return false
-        for (index in 0 until resources.length()) {
-            val status = resources.optJSONObject(index)?.optInt("status") ?: 0
-            if (status >= 400) return true
+        return listOf("errors", "rejections").any { key ->
+            val messages = json.optJSONArray(key)
+            messages != null && (0 until messages.length()).any { index ->
+                val message = messages.optString(index).trim()
+                message.isNotEmpty() && message != "omitted"
+            }
         }
-        return false
     }
 
     fun summarise(
@@ -238,6 +240,8 @@ object NavigationWatch {
             "vis=${json.optString("visibility")} dcl=${json.optBoolean("dcl")} load=${json.optBoolean("load")} " +
             "navId=${json.optLong("navId")} scripts=${scriptOutcomes(json)} " +
             "errors=${json.optJSONArray("errors")?.length() ?: 0} " +
+            "resourceErrors=${json.optJSONArray("resourceErrors")?.length() ?: 0} " +
+            "rejections=${json.optJSONArray("rejections")?.length() ?: 0} " +
             "resources=${resourceBrief(json.optJSONArray("resources"))} " +
             "timing=${json.optJSONObject("timing")?.toString()?.take(120) ?: "none"}"
     }
@@ -259,7 +263,7 @@ object NavigationWatch {
             observation != NavigationObservation.PLAYABLE &&
             observation != NavigationObservation.NATIVE_OFFLINE_COMPUTING
         ) {
-            return "A script on the game page failed. The save was not changed."
+            return "The game did not become ready after a JavaScript error. The save was not changed."
         }
         return when (observation) {
             NavigationObservation.GAME_LOADED_NOT_READY ->
