@@ -137,7 +137,13 @@ class SiliconBerylliumDeusPlayTest {
         composeRule.onNode(loadCopy).performScrollTo().performClick()
         composeRule.onNode(loadCopy).performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 60_000) {
-            composeRule.onAllNodesWithContentDescription("Menu").fetchSemanticsNodes().isNotEmpty()
+            // Menu also exists while Opening; keep advancing Compose until
+            // the actual game document has replaced its bootstrap document.
+            composeRule.waitForIdle()
+            val urls = webUrls()
+            urls.contains(com.example.hub.games.SiliconBerylliumDeusSave.LAUNCH_URL) &&
+                !urls.contains("/__ih/bootstrap/") &&
+                composeRule.onAllNodesWithText("Opening $SBD", substring = true).fetchSemanticsNodes().isEmpty()
         }
         val restored = requireWeb(SBD_URL_PART)
         waitReady(restored)
