@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "definitionVersion": 1,
+  "gameId": "silicon-beryllium-deus",
+  "displayName": "Silicon Beryllium Deus",
+  "sourceUrl": "https://demonin.com/games/siliconBerylliumDeus/",
+  "launchUrl": "https://demonin.com/games/siliconBerylliumDeus/",
+  "navigationRules": {
+    "maxDepth": 1,
+    "allowSameOriginNavigation": true,
+    "blockCrossOriginNavigation": false
+  },
+  "storageContext": {
+    "origin": "https://demonin.com",
+    "type": "top-level",
+    "keys": [
+      {
+        "name": "sibede",
+        "format": "sibede-save-json",
+        "freshness": "persisted-only",
+        "description": "IndexedDB sibede snapshot packed as native sibede-save JSON. Chunk typed arrays are base64. Gzip file timestamps are not stored."
+      },
+      {
+        "name": "sibede.settings",
+        "format": "json",
+        "freshness": "persisted-only",
+        "description": "Volume and camera preference. Restored with the envelope and never ranked as progress."
+      }
+    ]
+  },
+  "adapterId": "silicon-beryllium-deus-adapter",
+  "adapterVersion": "1.0.0",
+  "saveCoverage": {
+    "mode": "persisted-only",
+    "autosaveIntervalMs": 5000,
+    "keys": ["sibede", "sibede.settings"],
+    "coverage": "complete"
+  },
+  "displayDefaults": {
+    "showIcon": true,
+    "badgeText": "D",
+    "colorPrimary": "#8c00ff",
+    "colorSecondary": "#2a004d"
+  },
+  "versionProbe": {
+    "enabled": true,
+    "minVersion": null,
+    "field": "title",
+    "javascript": "return document.title || '';"
+  },
+  "compatibility": {
+    "minSdkVersion": 30,
+    "features": ["MULTI_PROFILE", "WEB_MESSAGE_LISTENER"],
+    "notes": "Live page https://demonin.com/games/siliconBerylliumDeus/. Progress is IndexedDB sibede, not localStorage. Native save() is not a window function. Capture snapshots the database. Offline progression is unsupported. Canvas input is mouse and keyboard; Hub injects a document-scoped touch bridge."
+  },
+  "resourceObservations": [
+    {
+      "type": "live-html",
+      "url": "https://demonin.com/games/siliconBerylliumDeus/",
+      "observed": "The page is a WebGL2 canvas. startGame opens IndexedDB sibede version 1 with stores meta and chunks. Autosave is 5000 ms plus visibilitychange. Export packs sibede-save JSON and gzips it when CompressionStream exists."
+    }
+  ]
+}

@@ -2318,7 +2318,8 @@ class SessionController(
                 return false
             }
             val marker = raw.trim().trim('"')
-            marker == "peek" || marker == "write" || marker == "rollback" || marker == "error"
+            marker == "peek" || marker == "write" || marker == "rollback" ||
+                marker == "error" || marker == "pending"
         } catch (e: Exception) {
             Log.e(TAG, "bootstrap check failed", e)
             true

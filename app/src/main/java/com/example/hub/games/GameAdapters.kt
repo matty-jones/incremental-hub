@@ -10,6 +10,7 @@ object GameAdapters {
         "trimps-adapter" -> TrimpsAdapter()
         "synergism-adapter" -> SynergismAdapter()
         "ethereal-farm-adapter" -> EtherealFarmAdapter()
+        "silicon-beryllium-deus-adapter" -> SiliconBerylliumDeusAdapter()
         else -> null
     }
 }

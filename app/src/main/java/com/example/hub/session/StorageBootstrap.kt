@@ -45,6 +45,16 @@ object StorageBootstrap {
     }
 
     fun document(phase: DocumentPhase, storageKey: String, payload: String?): String {
+        if (usesIndexedDb(storageKey)) {
+            val marker = when (phase) {
+                DocumentPhase.PEEK, DocumentPhase.GAME -> "peek"
+                DocumentPhase.WRITE -> "write"
+                DocumentPhase.ROLLBACK -> "rollback"
+            }
+            val peek = phase == DocumentPhase.PEEK || phase == DocumentPhase.GAME
+            val action = com.example.hub.games.SiliconBerylliumDeusSave.bootstrapScript(peek, marker, payload)
+            return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><script>$action</script></body></html>"
+        }
         val action = when (phase) {
             DocumentPhase.PEEK, DocumentPhase.GAME -> "window.$MARKER='peek';"
             DocumentPhase.WRITE -> writeBody(storageKey, payload, "write")
@@ -52,6 +62,9 @@ object StorageBootstrap {
         }
         return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><script>$action</script></body></html>"
     }
+
+    fun usesIndexedDb(storageKey: String): Boolean =
+        storageKey == com.example.hub.games.SiliconBerylliumDeusSave.STORAGE_KEY
 
     /**
      * Serves the bootstrap document only for the spec's synthetic main-frame URL.

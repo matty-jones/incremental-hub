@@ -190,6 +190,7 @@ class WebViewHostTest {
         assertTrue(wantsDocumentLayout(FE_URL))
         assertFalse(wantsDocumentLayout("https://synergism.cc/"))
         assertFalse(wantsDocumentLayout("https://lodev.org/etherealfarm/"))
+        assertFalse(wantsDocumentLayout("https://demonin.com/games/siliconBerylliumDeus/"))
         assertFalse(wantsDocumentLayout("https://example.com/"))
         assertFalse(wantsDocumentLayout("about:blank"))
         assertFalse(wantsDocumentLayout(null))

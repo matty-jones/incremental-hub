@@ -23,6 +23,7 @@ import androidx.webkit.WebViewFeature
 import com.example.hub.games.DocumentLayout
 import com.example.hub.games.EtherealFarmAdapter
 import com.example.hub.games.SharkLayout
+import com.example.hub.games.SiliconBerylliumDeusLayout
 import com.example.hub.games.TrimpsLayout
 import com.example.hub.games.unwrapJsResult
 import com.example.hub.session.DiagnosticSeverity
@@ -479,6 +480,8 @@ internal fun isSharkUrl(url: String?): Boolean = url?.contains("shark-incrementa
 
 internal fun isEtherealUrl(url: String?): Boolean = url?.contains("etherealfarm") == true
 
+internal fun isSbdUrl(url: String?): Boolean = url?.contains("siliconBerylliumDeus") == true
+
 private fun installNavigationObserver(
     webView: WebView,
     slot: Slot,
@@ -700,6 +703,7 @@ private fun reconcilePresentation(webView: WebView, slot: Slot) {
     if (flush || slot.layoutAppliedForUrl != url) {
         if (isSharkUrl(url)) webView.evaluateJavascript(SharkLayout.injectionScript(), null)
         if (url.contains("trimps.github.io")) webView.evaluateJavascript(TrimpsLayout.injectionScript(), null)
+        if (isSbdUrl(url)) webView.evaluateJavascript(SiliconBerylliumDeusLayout.injectionScript(), null)
         if (wantsDocumentLayout(url)) {
             val layoutUrl = url
             val metrics = if (isSharkUrl(url)) SharkLayout.STABLE_METRICS else ""
