@@ -3,12 +3,15 @@ package com.example.hub
 import android.os.ParcelFileDescriptor
 import android.view.ViewGroup
 import android.webkit.WebView
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebViewClient
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.example.hub.games.EnvelopeDecode
 import com.example.hub.games.PayloadDigest
 import com.example.hub.games.PeekOutcome
@@ -19,6 +22,7 @@ import com.example.hub.games.SiliconBerylliumDeusAdapter
 import com.example.hub.games.SiliconBerylliumDeusLayout
 import com.example.hub.games.SiliconBerylliumDeusSave
 import com.example.hub.session.DocumentPhase
+import com.example.hub.session.NavigationWatch
 import com.example.hub.session.StorageBootstrap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -30,6 +34,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.ByteArrayInputStream
 import java.io.InputStreamReader
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -42,6 +47,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 @RunWith(AndroidJUnit4::class)
 class SiliconBerylliumDeusQualificationTest {
+    private val blockedAnalytics = AtomicInteger(0)
     private val adapter = SiliconBerylliumDeusAdapter()
     private val ticket = QualificationResult(
         "silicon-beryllium-deus",
@@ -73,6 +79,12 @@ class SiliconBerylliumDeusQualificationTest {
             val web = addWeb(scenario, finishes, PROFILE)
             val ready = waitReady(web, 120_000)
             val probe = json(eval(web, PROBE))
+            val navigation = json(eval(web, NavigationWatch.PROBE))
+            lines += "caseBlockedAnalytics=" + if (
+                ready && blockedAnalytics.get() > 0 &&
+                    (navigation.optJSONArray("resourceErrors")?.length() ?: 0) > 0
+            ) "PASS" else "FAIL"
+            lines += "blockedAnalytics=${blockedAnalytics.get()} resourceErrors=${navigation.optJSONArray("resourceErrors")?.length() ?: 0}"
             lines += "caseTitle=" + if (
                 ready &&
                     probe.optBoolean("canvas") &&
@@ -320,7 +332,23 @@ class SiliconBerylliumDeusQualificationTest {
             web.settings.loadWithOverviewMode = true
             web.settings.textZoom = 100
             WebViewCompat.setProfile(web, profile)
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(
+                    web, NavigationWatch.observerScript(1, "1t1"), setOf(SiliconBerylliumDeusSave.ORIGIN),
+                )
+            }
             web.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    if (!request.isForMainFrame && request.url.host == "static.cloudflareinsights.com") {
+                        blockedAnalytics.incrementAndGet()
+                        return WebResourceResponse(
+                            "text/plain", "utf-8", 503, "Blocked in qualification",
+                            emptyMap(), ByteArrayInputStream(ByteArray(0)),
+                        )
+                    }
+                    return null
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     finishes.incrementAndGet()
                 }
@@ -620,7 +648,8 @@ class SiliconBerylliumDeusQualificationTest {
                 " power: !!(window.sibede && window.sibede.powerWaiting)," +
                 " cssW: Math.round(box.width), cssH: Math.round(box.height)," +
                 " bufW: c ? c.width : 0, bufH: c ? c.height : 0," +
-                " viewW: window.innerWidth, viewH: window.innerHeight, scale: scale}); })()"
+                " viewW: document.documentElement.clientWidth || window.innerWidth," +
+                " viewH: document.documentElement.clientHeight || window.innerHeight, scale: scale}); })()"
         private const val RUNTIME =
             "(function(){ if (!window.sibede || !window.sibede.world) return '{}';" +
                 " return JSON.stringify({seed: window.sibede.world.seed}); })()"

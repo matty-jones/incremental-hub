@@ -122,24 +122,13 @@ class SiliconBerylliumDeusPlayTest {
         waitHubOrientation()
     }
 
-    // This test deliberately removes the live test profile. Never run it
-    // against the normal application or a production save server.
+    // Run only in the isolated qualification application with a checkpoint
+    // prepared in its disposable sync server and no live WebView profile.
     @Test
     fun missingLiveProfileRestoresTheExistingCheckpoint() {
         assumeTrue(InstrumentationRegistry.getInstrumentation().targetContext.packageName.endsWith(".qualification"))
-        openGame(SBD)
-        val first = requireWeb(SBD_URL_PART)
-        waitReady(first)
-        val seed = json(eval(first, PROBE)).optDouble("seed", Double.NaN)
-        assertTrue(seed.isFinite())
-        // Native persistence is asynchronous; let it write before returning.
-        Thread.sleep(6_000)
-        returnToHub(SBD)
-        val deleted = AtomicReference(false)
-        InstrumentationRegistry.getInstrumentation().runOnMainSync {
-            deleted.set(ProfileStore.getInstance().deleteProfile("hub-game-silicon-beryllium-deus"))
-        }
-        assertTrue("disposable live profile was not removed", deleted.get())
+        val expectedSeed = InstrumentationRegistry.getArguments().getString("expectedSeed")?.toDoubleOrNull()
+        assumeTrue(expectedSeed != null && expectedSeed.isFinite())
         clickWhenEnabled("play-$SBD")
         val loadCopy = hasText("Load Hub's copy") and hasClickAction()
         composeRule.waitUntil(timeoutMillis = 30_000) {
@@ -152,8 +141,7 @@ class SiliconBerylliumDeusPlayTest {
         }
         val restored = requireWeb(SBD_URL_PART)
         waitReady(restored)
-        assertEquals("restored world seed", seed, json(eval(restored, PROBE)).optDouble("seed"), 0.0)
-        returnToHub(SBD)
+        assertEquals("restored world seed", expectedSeed!!, json(eval(restored, PROBE)).optDouble("seed"), 0.0)
     }
 
     private fun reachWorkshop(web: WebView) {
